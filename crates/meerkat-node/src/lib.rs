@@ -597,6 +597,20 @@ pub async fn read_stale(node: &str, token: &str, key: &str) -> Result<Option<Str
     Ok(response.get("value").cloned().flatten())
 }
 
+pub async fn fetch_health(node: &str) -> Result<Health> {
+    let client = Client::new();
+    Ok(client
+        .get(format!("{}/health", node.trim_end_matches('/')))
+        .send()
+        .await
+        .context("fetch health")?
+        .error_for_status()
+        .context("health status")?
+        .json::<Health>()
+        .await
+        .context("decode health")?)
+}
+
 async fn health(State(state): State<AppState>) -> Json<Health> {
     let inner = state.inner.lock().await;
     Json(Health {

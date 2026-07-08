@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use meerkat_kv::Command;
-use meerkat_node::{parse_peer, read_stale, serve, submit, NodeConfig};
+use meerkat_node::{fetch_health, parse_peer, read_stale, serve, submit, NodeConfig};
 
 #[derive(Debug, Parser)]
 #[command(name = "meerkat-node")]
@@ -71,6 +71,10 @@ enum Commands {
         #[arg(long)]
         node: String,
         key: String,
+    },
+    Health {
+        #[arg(long)]
+        node: String,
     },
 }
 
@@ -199,6 +203,10 @@ async fn main() -> Result<()> {
                 "{:?}",
                 read_stale(&node, required_token(cli.token.as_deref())?, &key).await?
             );
+            Ok(())
+        }
+        Commands::Health { node } => {
+            println!("{:#?}", fetch_health(&node).await?);
             Ok(())
         }
     }

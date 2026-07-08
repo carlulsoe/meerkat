@@ -48,6 +48,31 @@ Commit:
 
 - Pending until this log update is committed.
 
+## 2026-07-08 - Milestone 4: CLI And Documentation Polish
+
+Scope:
+
+- Added `meerkat-node health --node <url>`.
+- Documented how to run the automated 3-node proof.
+- Documented manual 3-node startup with peer/client tokens and data directories.
+- Documented client commands for health, put, get, CAS, lease acquire, and stale get.
+- Updated next-work notes to reflect the simulator and durable recovery work now present.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Pending until this log update is committed.
+
 ## 2026-07-08 - Milestone 3: Durable Node Recovery
 
 Scope:

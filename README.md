@@ -20,10 +20,50 @@ The implemented core follows the concrete QuePaxa shape from the paper:
 - a designated leader can decide on the phase-0 fast path when all quorum replies first saw the leader's maximum-priority proposal.
 - otherwise the proposer spreads and gathers the best observed proposal and decides in phase 2 when its working proposal equals the best prior-step aggregate.
 
+## Run A Local Cluster
+
+Build and run the automated proof:
+
+```bash
+scripts/live-test.sh
+```
+
+Start three nodes manually:
+
+```bash
+export MEERKAT_CLIENT_TOKEN=client-dev
+
+target/debug/meerkat-node serve --id 1 --bind 127.0.0.1:7201 --leader 1 \
+  --cluster-token cluster-dev --client-token "$MEERKAT_CLIENT_TOKEN" --data-dir .data/node1 \
+  --peer 1=http://127.0.0.1:7201 --peer 2=http://127.0.0.1:7202 --peer 3=http://127.0.0.1:7203
+
+target/debug/meerkat-node serve --id 2 --bind 127.0.0.1:7202 --leader 1 \
+  --cluster-token cluster-dev --client-token "$MEERKAT_CLIENT_TOKEN" --data-dir .data/node2 \
+  --peer 1=http://127.0.0.1:7201 --peer 2=http://127.0.0.1:7202 --peer 3=http://127.0.0.1:7203
+
+target/debug/meerkat-node serve --id 3 --bind 127.0.0.1:7203 --leader 1 \
+  --cluster-token cluster-dev --client-token "$MEERKAT_CLIENT_TOKEN" --data-dir .data/node3 \
+  --peer 1=http://127.0.0.1:7201 --peer 2=http://127.0.0.1:7202 --peer 3=http://127.0.0.1:7203
+```
+
+Use the client:
+
+```bash
+target/debug/meerkat-node health --node http://127.0.0.1:7201
+target/debug/meerkat-node put --node http://127.0.0.1:7201 alpha one
+target/debug/meerkat-node get --node http://127.0.0.1:7202 alpha
+target/debug/meerkat-node cas --node http://127.0.0.1:7203 alpha --expected one two
+target/debug/meerkat-node lease-acquire --node http://127.0.0.1:7202 writer node-a 1
+target/debug/meerkat-node stale-get --node http://127.0.0.1:7201 alpha
+```
+
+`--cluster-token` authenticates peer-only recorder and apply RPCs. `--client-token` authenticates client commands and stale reads. Keep them distinct.
+
+With `--data-dir`, each node writes JSONL command and recorder logs and replays them on restart.
+
 ## Next Work
 
-- Add a real simulated scheduler with delayed, reordered, and dropped messages.
-- Drive multiple proposers concurrently against the same slot.
-- Add property tests for agreement, validity, and no divergent decided slot.
-- Add persistence only after the in-memory protocol is easy to inspect and replay.
-
+- Add randomized/property-test generation on top of `quepaxa-sim`.
+- Add batching and snapshots/compaction for long-running nodes.
+- Add membership reconfiguration.
+- Add production transport hardening and observability.
