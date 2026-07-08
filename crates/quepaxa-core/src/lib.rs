@@ -1,0 +1,510 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt::Debug;
+
+use serde::{Deserialize, Serialize};
+
+pub type NodeId = u64;
+pub type Slot = u64;
+pub type Step = u64;
+pub type Priority = u64;
+
+pub const FIRST_ROUND_STEP: Step = 4;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Proposal<V> {
+    pub priority: Priority,
+    pub proposer: NodeId,
+    pub value: V,
+}
+
+impl<V> Proposal<V> {
+    pub fn new(priority: Priority, proposer: NodeId, value: V) -> Self {
+        Self {
+            priority,
+            proposer,
+            value,
+        }
+    }
+}
+
+impl<V: Eq> Ord for Proposal<V> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.priority, self.proposer).cmp(&(other.priority, other.proposer))
+    }
+}
+
+impl<V: Eq> PartialOrd for Proposal<V> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RecordReply<V> {
+    pub recorder: NodeId,
+    pub step: Step,
+    pub first_current: Option<Proposal<V>>,
+    pub aggregate_prior: Option<Proposal<V>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IntervalSummaryRegister<V> {
+    current_step: Step,
+    first_current: Option<Proposal<V>>,
+    aggregate_current: Option<Proposal<V>>,
+    aggregate_prior: Option<Proposal<V>>,
+}
+
+impl<V: Clone + Eq> Default for IntervalSummaryRegister<V> {
+    fn default() -> Self {
+        Self {
+            current_step: 0,
+            first_current: None,
+            aggregate_current: None,
+            aggregate_prior: None,
+        }
+    }
+}
+
+impl<V: Clone + Eq> IntervalSummaryRegister<V> {
+    pub fn record(
+        &mut self,
+        step: Step,
+        proposal: Proposal<V>,
+    ) -> (Step, Option<Proposal<V>>, Option<Proposal<V>>) {
+        if step == self.current_step {
+            if self.first_current.is_none() {
+                self.first_current = Some(proposal.clone());
+            }
+            self.aggregate_current = max_proposal(self.aggregate_current.take(), Some(proposal));
+        } else if step > self.current_step {
+            self.aggregate_prior = if step == self.current_step + 1 {
+                self.aggregate_current.take()
+            } else {
+                None
+            };
+            self.current_step = step;
+            self.first_current = Some(proposal.clone());
+            self.aggregate_current = Some(proposal);
+        }
+
+        (
+            self.current_step,
+            self.first_current.clone(),
+            self.aggregate_prior.clone(),
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Recorder<V> {
+    id: NodeId,
+    slots: HashMap<Slot, IntervalSummaryRegister<V>>,
+}
+
+impl<V: Clone + Eq> Recorder<V> {
+    pub fn new(id: NodeId) -> Self {
+        Self {
+            id,
+            slots: HashMap::new(),
+        }
+    }
+
+    pub fn id(&self) -> NodeId {
+        self.id
+    }
+
+    pub fn record(&mut self, slot: Slot, step: Step, proposal: Proposal<V>) -> RecordReply<V> {
+        let isr = self.slots.entry(slot).or_default();
+        let (step, first_current, aggregate_prior) = isr.record(step, proposal);
+        RecordReply {
+            recorder: self.id,
+            step,
+            first_current,
+            aggregate_prior,
+        }
+    }
+}
+
+pub trait PrioritySource {
+    fn priority(&mut self, round: u64, proposer: NodeId, recorder: NodeId) -> Priority;
+}
+
+#[derive(Clone, Debug)]
+pub struct DeterministicPriorities {
+    next: Priority,
+    max_exclusive: Priority,
+}
+
+impl DeterministicPriorities {
+    pub fn new(max_exclusive: Priority) -> Self {
+        assert!(
+            max_exclusive > 1,
+            "need at least one non-zero random priority"
+        );
+        Self {
+            next: 1,
+            max_exclusive,
+        }
+    }
+}
+
+impl PrioritySource for DeterministicPriorities {
+    fn priority(&mut self, _round: u64, proposer: NodeId, recorder: NodeId) -> Priority {
+        let span = self.max_exclusive - 1;
+        let priority = ((self.next.wrapping_add(proposer).wrapping_add(recorder)) % span) + 1;
+        self.next = self.next.wrapping_add(1);
+        priority
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ProposeError {
+    NotEnoughLiveRecorders { live: usize, quorum: usize },
+    MissingProposal { step: Step },
+    StepLimitExceeded { slot: Slot, step_limit: Step },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Decision<V> {
+    pub slot: Slot,
+    pub value: V,
+    pub decided_by: NodeId,
+    pub step: Step,
+    pub fast_path: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProposerConfig {
+    pub proposer: NodeId,
+    pub leader: Option<NodeId>,
+    pub highest_priority: Priority,
+    pub step_limit: Step,
+}
+
+impl ProposerConfig {
+    pub fn new(proposer: NodeId, leader: Option<NodeId>) -> Self {
+        Self {
+            proposer,
+            leader,
+            highest_priority: u64::MAX,
+            step_limit: 4 * 256,
+        }
+    }
+
+    fn is_leader(&self) -> bool {
+        self.leader == Some(self.proposer)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Cluster<V> {
+    recorders: Vec<Recorder<V>>,
+    crashed: HashSet<NodeId>,
+}
+
+impl<V: Clone + Debug + Eq> Cluster<V> {
+    pub fn new(ids: impl IntoIterator<Item = NodeId>) -> Self {
+        Self {
+            recorders: ids.into_iter().map(Recorder::new).collect(),
+            crashed: HashSet::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.recorders.len()
+    }
+
+    pub fn quorum(&self) -> usize {
+        (self.recorders.len() / 2) + 1
+    }
+
+    pub fn crash(&mut self, id: NodeId) {
+        self.crashed.insert(id);
+    }
+
+    pub fn recover(&mut self, id: NodeId) {
+        self.crashed.remove(&id);
+    }
+
+    pub fn propose<P: PrioritySource>(
+        &mut self,
+        slot: Slot,
+        preferred_value: V,
+        config: ProposerConfig,
+        priorities: &mut P,
+    ) -> Result<Decision<V>, ProposeError> {
+        let quorum = self.quorum();
+        let live = self
+            .recorders
+            .iter()
+            .filter(|recorder| !self.crashed.contains(&recorder.id()))
+            .count();
+        if live < quorum {
+            return Err(ProposeError::NotEnoughLiveRecorders { live, quorum });
+        }
+
+        let mut step = FIRST_ROUND_STEP;
+        let mut proposal = Proposal::new(config.highest_priority, config.proposer, preferred_value);
+
+        while step <= config.step_limit {
+            let phase = step % 4;
+            let replies = self.record_quorum(slot, step, &proposal, &config, priorities, quorum)?;
+
+            if replies.iter().all(|reply| reply.step == step) {
+                match phase {
+                    0 => {
+                        if let Some(fast_path) =
+                            unanimous_first_with_priority(&replies, config.highest_priority)
+                        {
+                            return Ok(Decision {
+                                slot,
+                                value: fast_path.value,
+                                decided_by: config.proposer,
+                                step,
+                                fast_path: true,
+                            });
+                        }
+                        proposal =
+                            best_first(&replies).ok_or(ProposeError::MissingProposal { step })?;
+                    }
+                    1 => {}
+                    2 => {
+                        let best =
+                            best_prior(&replies).ok_or(ProposeError::MissingProposal { step })?;
+                        if proposal == best {
+                            return Ok(Decision {
+                                slot,
+                                value: proposal.value,
+                                decided_by: config.proposer,
+                                step,
+                                fast_path: false,
+                            });
+                        }
+                    }
+                    3 => {
+                        proposal =
+                            best_prior(&replies).ok_or(ProposeError::MissingProposal { step })?;
+                    }
+                    _ => unreachable!("phase is step modulo 4"),
+                }
+                step += 1;
+            } else if let Some(reply) = replies
+                .iter()
+                .filter(|reply| reply.step > step)
+                .max_by_key(|reply| reply.step)
+            {
+                step = reply.step;
+                proposal = reply
+                    .first_current
+                    .clone()
+                    .ok_or(ProposeError::MissingProposal { step })?;
+            } else {
+                step += 1;
+            }
+        }
+
+        Err(ProposeError::StepLimitExceeded {
+            slot,
+            step_limit: config.step_limit,
+        })
+    }
+
+    fn record_quorum<P: PrioritySource>(
+        &mut self,
+        slot: Slot,
+        step: Step,
+        proposal: &Proposal<V>,
+        config: &ProposerConfig,
+        priorities: &mut P,
+        quorum: usize,
+    ) -> Result<Vec<RecordReply<V>>, ProposeError> {
+        let mut replies = Vec::with_capacity(quorum);
+        let round = step / 4;
+        let phase = step % 4;
+
+        for recorder in &mut self.recorders {
+            if self.crashed.contains(&recorder.id()) {
+                continue;
+            }
+
+            let mut proposal = proposal.clone();
+            if phase == 0 && (step > FIRST_ROUND_STEP || !config.is_leader()) {
+                proposal.priority = priorities.priority(round, config.proposer, recorder.id());
+            }
+
+            replies.push(recorder.record(slot, step, proposal));
+            if replies.len() == quorum {
+                return Ok(replies);
+            }
+        }
+
+        Err(ProposeError::NotEnoughLiveRecorders {
+            live: replies.len(),
+            quorum,
+        })
+    }
+}
+
+fn best_first<V: Clone + Eq>(replies: &[RecordReply<V>]) -> Option<Proposal<V>> {
+    replies
+        .iter()
+        .filter_map(|reply| reply.first_current.clone())
+        .max()
+}
+
+fn best_prior<V: Clone + Eq>(replies: &[RecordReply<V>]) -> Option<Proposal<V>> {
+    replies
+        .iter()
+        .filter_map(|reply| reply.aggregate_prior.clone())
+        .max()
+}
+
+fn unanimous_first_with_priority<V: Clone + Eq>(
+    replies: &[RecordReply<V>],
+    priority: Priority,
+) -> Option<Proposal<V>> {
+    let first = replies.first()?.first_current.as_ref()?;
+    if first.priority != priority {
+        return None;
+    }
+    if replies
+        .iter()
+        .all(|reply| reply.first_current.as_ref() == Some(first))
+    {
+        Some(first.clone())
+    } else {
+        None
+    }
+}
+
+fn max_proposal<V: Eq>(
+    left: Option<Proposal<V>>,
+    right: Option<Proposal<V>>,
+) -> Option<Proposal<V>> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(std::cmp::max(left, right)),
+        (Some(left), None) => Some(left),
+        (None, Some(right)) => Some(right),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isr_returns_current_first_and_prior_aggregate() {
+        let mut isr = IntervalSummaryRegister::default();
+        let low = Proposal::new(1, 1, "low");
+        let high = Proposal::new(9, 2, "high");
+
+        let reply = isr.record(4, low.clone());
+        assert_eq!(reply, (4, Some(low.clone()), None));
+
+        let reply = isr.record(4, high.clone());
+        assert_eq!(reply, (4, Some(low), None));
+
+        let next = Proposal::new(2, 3, "next");
+        let reply = isr.record(5, next.clone());
+        assert_eq!(reply, (5, Some(next), Some(high)));
+    }
+
+    #[test]
+    fn leader_can_decide_on_phase_zero_fast_path() {
+        let mut cluster = Cluster::new([1, 2, 3]);
+        let mut priorities = DeterministicPriorities::new(10);
+
+        let decision = cluster
+            .propose(
+                0,
+                "value-a",
+                ProposerConfig::new(1, Some(1)),
+                &mut priorities,
+            )
+            .unwrap();
+
+        assert_eq!(decision.value, "value-a");
+        assert_eq!(decision.step, FIRST_ROUND_STEP);
+        assert!(decision.fast_path);
+    }
+
+    #[test]
+    fn non_leader_decides_after_spread_and_gather() {
+        let mut cluster = Cluster::new([1, 2, 3]);
+        let mut priorities = DeterministicPriorities::new(10);
+
+        let decision = cluster
+            .propose(
+                7,
+                "value-b",
+                ProposerConfig::new(2, Some(1)),
+                &mut priorities,
+            )
+            .unwrap();
+
+        assert_eq!(decision.value, "value-b");
+        assert_eq!(decision.step, FIRST_ROUND_STEP + 2);
+        assert!(!decision.fast_path);
+    }
+
+    #[test]
+    fn majority_can_decide_with_one_crashed_recorder() {
+        let mut cluster = Cluster::new([1, 2, 3]);
+        cluster.crash(3);
+        let mut priorities = DeterministicPriorities::new(10);
+
+        let decision = cluster
+            .propose(
+                11,
+                "value-c",
+                ProposerConfig::new(1, Some(1)),
+                &mut priorities,
+            )
+            .unwrap();
+
+        assert_eq!(decision.value, "value-c");
+    }
+
+    #[test]
+    fn unknown_crashed_recorders_do_not_reduce_liveness() {
+        let mut cluster = Cluster::new([1, 2, 3]);
+        cluster.crash(999);
+        cluster.crash(1000);
+        let mut priorities = DeterministicPriorities::new(10);
+
+        let decision = cluster
+            .propose(
+                12,
+                "value-d",
+                ProposerConfig::new(1, Some(1)),
+                &mut priorities,
+            )
+            .unwrap();
+
+        assert_eq!(decision.value, "value-d");
+    }
+
+    #[test]
+    fn fast_path_requires_unanimous_max_priority_proposal() {
+        let left = Proposal::new(u64::MAX, 1, "left");
+        let right = Proposal::new(u64::MAX, 2, "right");
+        let replies = vec![
+            RecordReply {
+                recorder: 1,
+                step: FIRST_ROUND_STEP,
+                first_current: Some(left),
+                aggregate_prior: None,
+            },
+            RecordReply {
+                recorder: 2,
+                step: FIRST_ROUND_STEP,
+                first_current: Some(right),
+                aggregate_prior: None,
+            },
+        ];
+
+        assert_eq!(unanimous_first_with_priority(&replies, u64::MAX), None);
+    }
+}
