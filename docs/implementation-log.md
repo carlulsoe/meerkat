@@ -48,6 +48,38 @@ Commit:
 
 - Pending until this log update is committed.
 
+## 2026-07-08 - Milestone 3: Durable Node Recovery
+
+Scope:
+
+- Added optional `--data-dir` support to `meerkat-node serve`.
+- Added per-node JSONL command logs for learned decided commands.
+- Added per-node JSONL recorder logs for durable recorder state.
+- Added startup replay from command and recorder logs to rebuild KV, lease, and recorder state.
+- Added persistence regression coverage for command-log replay, pending future decisions, recorder replay, and truncated final log lines.
+- Extended `scripts/live-test.sh` so every node runs with a data directory and node `1` is restarted mid-test to verify recovered stale reads.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+- Accepted and fixed earlier findings:
+  - persisted command writes are synced and errors are surfaced before acknowledgement
+  - recorder state is persisted and replayed
+  - future decided slots are persisted before gaps close
+  - applied slots answer recorder requests from durable applied commands
+  - truncated final JSONL lines are tolerated during recovery
+
+Commit:
+
+- Pending until this log update is committed.
+
 ## 2026-07-08 - Milestone 2: Deterministic QuePaxa Simulator
 
 Scope:

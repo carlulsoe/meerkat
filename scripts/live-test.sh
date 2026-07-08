@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT/target/debug/meerkat-node"
 LOG_DIR="$(mktemp -d)"
+DATA_DIR="$LOG_DIR/data"
 
 cleanup() {
   for pid in ${PIDS:-}; do
@@ -24,13 +25,13 @@ PEERS=(
   --peer 3=http://127.0.0.1:7203
 )
 
-RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --leader 1 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" "${PEERS[@]}" >"$LOG_DIR/node1.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --leader 1 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node1" "${PEERS[@]}" >"$LOG_DIR/node1.log" 2>&1 &
 PID1="$!"
 PIDS="$PID1"
-RUST_LOG=warn "$BIN" serve --id 2 --bind 127.0.0.1:7202 --leader 1 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" "${PEERS[@]}" >"$LOG_DIR/node2.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 2 --bind 127.0.0.1:7202 --leader 1 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node2" "${PEERS[@]}" >"$LOG_DIR/node2.log" 2>&1 &
 PID2="$!"
 PIDS="$PIDS $PID2"
-RUST_LOG=warn "$BIN" serve --id 3 --bind 127.0.0.1:7203 --leader 1 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" "${PEERS[@]}" >"$LOG_DIR/node3.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 3 --bind 127.0.0.1:7203 --leader 1 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node3" "${PEERS[@]}" >"$LOG_DIR/node3.log" 2>&1 &
 PID3="$!"
 PIDS="$PIDS $PID3"
 
@@ -62,6 +63,19 @@ for port in 7201 7202 7203; do
   test "$value" = 'Some("two")'
 done
 test "$("$BIN" stale-get --node http://127.0.0.1:7201 'slash/key')" = 'Some("pathvalue")'
+
+kill "$PID1"
+wait "$PID1" 2>/dev/null || true
+RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --leader 1 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node1" "${PEERS[@]}" >"$LOG_DIR/node1-restart.log" 2>&1 &
+PID1="$!"
+PIDS="$PID1 $PID2 $PID3"
+for _ in $(seq 1 100); do
+  if curl -fs "http://127.0.0.1:7201/health" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.05
+done
+test "$("$BIN" stale-get --node http://127.0.0.1:7201 alpha)" = 'Some("two")'
 
 kill "$PID2"
 wait "$PID2" 2>/dev/null || true

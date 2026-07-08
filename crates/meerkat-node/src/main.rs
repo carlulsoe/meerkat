@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -28,6 +29,8 @@ enum Commands {
         cluster_token: String,
         #[arg(long, env = "MEERKAT_CLIENT_TOKEN")]
         client_token: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
         #[arg(long = "peer", required = true)]
         peers: Vec<String>,
     },
@@ -89,6 +92,7 @@ async fn main() -> Result<()> {
             leader,
             cluster_token,
             client_token,
+            data_dir,
             peers,
         } => {
             let peers = peers
@@ -101,6 +105,7 @@ async fn main() -> Result<()> {
                     leader,
                     cluster_token,
                     client_token,
+                    data_dir,
                     peers,
                 },
                 bind,

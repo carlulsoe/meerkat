@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,6 +37,7 @@ pub struct NodeConfig {
     pub leader: Option<NodeId>,
     pub cluster_token: String,
     pub client_token: String,
+    pub data_dir: Option<PathBuf>,
     pub peers: Vec<Peer>,
 }
 
@@ -50,7 +54,11 @@ struct NodeState {
     recorder: Recorder<Command>,
     kv: KvState,
     decided: BTreeMap<Slot, Command>,
+    applied_commands: BTreeMap<Slot, Command>,
     applied_results: BTreeMap<Slot, CommandResult>,
+    command_log_path: Option<PathBuf>,
+    record_log_path: Option<PathBuf>,
+    persisted_slots: HashSet<Slot>,
     next_apply: Slot,
     next_propose: Slot,
 }
@@ -109,16 +117,10 @@ impl AppState {
         if config.cluster_token.trim().is_empty() || config.client_token.trim().is_empty() {
             bail!("cluster token and client token must be non-empty");
         }
+        let node_state = load_node_state(config.id, config.data_dir.as_deref())?;
 
         Ok(Self {
-            inner: Arc::new(Mutex::new(NodeState {
-                recorder: Recorder::new(config.id),
-                kv: KvState::default(),
-                decided: BTreeMap::new(),
-                applied_results: BTreeMap::new(),
-                next_apply: 0,
-                next_propose: 0,
-            })),
+            inner: Arc::new(Mutex::new(node_state)),
             config: Arc::new(config),
             client_command_lock: Arc::new(Mutex::new(())),
             client: Client::builder()
@@ -143,14 +145,31 @@ impl AppState {
         (self.config.peers.len() / 2) + 1
     }
 
-    async fn record_local(&self, request: RecordRequest) -> RecordReply<Command> {
+    async fn record_local(&self, request: RecordRequest) -> Result<RecordReply<Command>> {
         let mut state = self.inner.lock().await;
-        state
+        if request.slot < state.next_apply {
+            let command = state
+                .applied_commands
+                .get(&request.slot)
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow!("slot {} is already applied but unavailable", request.slot)
+                })?;
+            let proposal = Proposal::new(HIGHEST_PRIORITY, self.config.id, command);
+            return Ok(RecordReply {
+                recorder: self.config.id,
+                step: request.step,
+                first_current: Some(proposal.clone()),
+                aggregate_prior: Some(proposal),
+            });
+        }
+        state.persist_record(&request)?;
+        Ok(state
             .recorder
-            .record(request.slot, request.step, request.proposal)
+            .record(request.slot, request.step, request.proposal))
     }
 
-    async fn apply_local(&self, request: ApplyRequest) -> CommandResult {
+    async fn apply_local(&self, request: ApplyRequest) -> Result<CommandResult> {
         let mut state = self.inner.lock().await;
         state.apply_decision(request.slot, request.command)
     }
@@ -278,7 +297,10 @@ impl AppState {
             };
 
             let reply = if peer.id == self.config.id {
-                self.record_local(request).await
+                match self.record_local(request).await {
+                    Ok(reply) => reply,
+                    Err(_) => continue,
+                }
             } else {
                 match self
                     .client
@@ -318,7 +340,7 @@ impl AppState {
 
     async fn apply_and_broadcast(&self, slot: Slot, command: Command) -> Result<CommandResult> {
         let request = ApplyRequest { slot, command };
-        let mut result = self.apply_local(request.clone()).await;
+        let mut result = self.apply_local(request.clone()).await?;
 
         for peer in self
             .config
@@ -359,26 +381,31 @@ impl AppState {
 }
 
 impl NodeState {
-    fn apply_decision(&mut self, slot: Slot, command: Command) -> CommandResult {
+    fn apply_decision(&mut self, slot: Slot, command: Command) -> Result<CommandResult> {
         if let Some(result) = self.applied_results.get(&slot) {
-            return result.clone();
+            return Ok(result.clone());
         }
 
         if let Some(existing) = self.decided.get(&slot) {
             if existing != &command {
-                return CommandResult::CompareAndSwap {
+                return Ok(CommandResult::CompareAndSwap {
                     previous: None,
                     applied: false,
-                };
+                });
             }
         }
 
-        self.decided.insert(slot, command);
+        if !self.decided.contains_key(&slot) {
+            self.persist_decision(slot, &command)?;
+            self.decided.insert(slot, command);
+        }
         let mut requested_result = None;
 
-        while let Some(command) = self.decided.remove(&self.next_apply) {
+        while let Some(command) = self.decided.get(&self.next_apply).cloned() {
             let applied_slot = self.next_apply;
-            let result = self.kv.apply(command);
+            self.decided.remove(&self.next_apply);
+            let result = self.kv.apply(command.clone());
+            self.applied_commands.insert(applied_slot, command);
             self.applied_results.insert(applied_slot, result.clone());
             if applied_slot == slot {
                 requested_result = Some(result);
@@ -387,8 +414,123 @@ impl NodeState {
         }
 
         self.next_propose = self.next_propose.max(self.next_apply);
-        requested_result.unwrap_or(CommandResult::Pending { slot })
+        Ok(requested_result.unwrap_or(CommandResult::Pending { slot }))
     }
+
+    fn persist_decision(&mut self, slot: Slot, command: &Command) -> Result<()> {
+        let Some(path) = &self.command_log_path else {
+            return Ok(());
+        };
+        if self.persisted_slots.contains(&slot) {
+            return Ok(());
+        }
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("open command log {}", path.display()))?;
+        let line = serde_json::to_string(&ApplyRequest {
+            slot,
+            command: command.clone(),
+        })
+        .context("encode command log entry")?;
+        writeln!(file, "{line}")
+            .with_context(|| format!("write command log {}", path.display()))?;
+        file.sync_data()
+            .with_context(|| format!("sync command log {}", path.display()))?;
+        self.persisted_slots.insert(slot);
+        Ok(())
+    }
+
+    fn persist_record(&mut self, request: &RecordRequest) -> Result<()> {
+        let Some(path) = &self.record_log_path else {
+            return Ok(());
+        };
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("open record log {}", path.display()))?;
+        let line = serde_json::to_string(request).context("encode record log entry")?;
+        writeln!(file, "{line}").with_context(|| format!("write record log {}", path.display()))?;
+        file.sync_data()
+            .with_context(|| format!("sync record log {}", path.display()))?;
+        Ok(())
+    }
+}
+
+fn load_node_state(id: NodeId, data_dir: Option<&FsPath>) -> Result<NodeState> {
+    let command_log_path = data_dir.map(|dir| dir.join(format!("node-{id}-commands.jsonl")));
+    let record_log_path = data_dir.map(|dir| dir.join(format!("node-{id}-records.jsonl")));
+    if let Some(dir) = data_dir {
+        fs::create_dir_all(dir).with_context(|| format!("create data dir {}", dir.display()))?;
+    }
+
+    let mut state = NodeState {
+        recorder: Recorder::new(id),
+        kv: KvState::default(),
+        decided: BTreeMap::new(),
+        applied_commands: BTreeMap::new(),
+        applied_results: BTreeMap::new(),
+        command_log_path: None,
+        record_log_path: None,
+        persisted_slots: HashSet::new(),
+        next_apply: 0,
+        next_propose: 0,
+    };
+
+    if let Some(path) = &record_log_path {
+        if path.exists() {
+            let file = fs::File::open(path)
+                .with_context(|| format!("open record log {}", path.display()))?;
+            let lines = BufReader::new(file)
+                .lines()
+                .collect::<std::io::Result<Vec<_>>>()
+                .with_context(|| format!("read record log {}", path.display()))?;
+            for (index, line) in lines.iter().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let entry: RecordRequest = match serde_json::from_str(line) {
+                    Ok(entry) => entry,
+                    Err(_) if index + 1 == lines.len() => break,
+                    Err(error) => return Err(error).context("decode record log entry"),
+                };
+                state
+                    .recorder
+                    .record(entry.slot, entry.step, entry.proposal);
+            }
+        }
+    }
+
+    if let Some(path) = &command_log_path {
+        if path.exists() {
+            let file = fs::File::open(path)
+                .with_context(|| format!("open command log {}", path.display()))?;
+            let lines = BufReader::new(file)
+                .lines()
+                .collect::<std::io::Result<Vec<_>>>()
+                .with_context(|| format!("read command log {}", path.display()))?;
+            for (index, line) in lines.iter().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let entry: ApplyRequest = match serde_json::from_str(line) {
+                    Ok(entry) => entry,
+                    Err(_) if index + 1 == lines.len() => break,
+                    Err(error) => return Err(error).context("decode command log entry"),
+                };
+                state.apply_decision(entry.slot, entry.command)?;
+                state.persisted_slots.insert(entry.slot);
+            }
+        }
+    }
+
+    state.command_log_path = command_log_path;
+    state.record_log_path = record_log_path;
+    Ok(state)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -470,7 +612,7 @@ async fn record(
     Json(request): Json<RecordRequest>,
 ) -> Result<Json<RecordReply<Command>>, AppError> {
     ensure_cluster_token(&state, &headers)?;
-    Ok(Json(state.record_local(request).await))
+    Ok(Json(state.record_local(request).await?))
 }
 
 async fn command(
@@ -488,7 +630,7 @@ async fn apply(
     Json(request): Json<ApplyRequest>,
 ) -> Result<Json<CommandResult>, AppError> {
     ensure_cluster_token(&state, &headers)?;
-    Ok(Json(state.apply_local(request).await))
+    Ok(Json(state.apply_local(request).await?))
 }
 
 async fn stale_get(
@@ -609,6 +751,7 @@ mod tests {
             leader: Some(1),
             cluster_token: "test".into(),
             client_token: "client".into(),
+            data_dir: None,
             peers: vec![
                 Peer {
                     id: 1,
@@ -631,6 +774,7 @@ mod tests {
             leader: Some(1),
             cluster_token: " ".into(),
             client_token: "client".into(),
+            data_dir: None,
             peers: vec![Peer {
                 id: 1,
                 url: "http://127.0.0.1:1".into(),
@@ -646,21 +790,29 @@ mod tests {
             recorder: Recorder::new(1),
             kv: KvState::default(),
             decided: BTreeMap::new(),
+            applied_commands: BTreeMap::new(),
             applied_results: BTreeMap::new(),
+            command_log_path: None,
+            record_log_path: None,
+            persisted_slots: HashSet::new(),
             next_apply: 0,
             next_propose: 0,
         };
 
-        let future = state.apply_decision(
-            1,
-            Command::Put {
-                key: "a".into(),
-                value: "future".into(),
-            },
-        );
+        let future = state
+            .apply_decision(
+                1,
+                Command::Put {
+                    key: "a".into(),
+                    value: "future".into(),
+                },
+            )
+            .unwrap();
         assert_eq!(future, CommandResult::Pending { slot: 1 });
 
-        let requested = state.apply_decision(0, Command::Get { key: "a".into() });
+        let requested = state
+            .apply_decision(0, Command::Get { key: "a".into() })
+            .unwrap();
 
         assert_eq!(requested, CommandResult::Value(None));
         assert_eq!(state.kv.stale_value("a"), Some("future"));
@@ -703,5 +855,125 @@ mod tests {
             unanimous_first_with_priority(&replies, HIGHEST_PRIORITY),
             None
         );
+    }
+
+    #[test]
+    fn persisted_command_log_replays_applied_state() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let path = tempdir.path();
+        let mut state = load_node_state(1, Some(path)).unwrap();
+
+        assert_eq!(
+            state
+                .apply_decision(
+                    0,
+                    Command::Put {
+                        key: "persisted".into(),
+                        value: "yes".into(),
+                    },
+                )
+                .unwrap(),
+            CommandResult::Written
+        );
+
+        let restored = load_node_state(1, Some(path)).unwrap();
+
+        assert_eq!(restored.kv.stale_value("persisted"), Some("yes"));
+        assert_eq!(restored.next_apply, 1);
+    }
+
+    #[test]
+    fn persisted_command_log_replays_pending_future_decisions() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let path = tempdir.path();
+        let mut state = load_node_state(1, Some(path)).unwrap();
+
+        assert_eq!(
+            state
+                .apply_decision(
+                    1,
+                    Command::Put {
+                        key: "future".into(),
+                        value: "yes".into(),
+                    },
+                )
+                .unwrap(),
+            CommandResult::Pending { slot: 1 }
+        );
+
+        let mut restored = load_node_state(1, Some(path)).unwrap();
+        assert_eq!(restored.next_apply, 0);
+        assert_eq!(
+            restored
+                .apply_decision(
+                    0,
+                    Command::Get {
+                        key: "future".into()
+                    }
+                )
+                .unwrap(),
+            CommandResult::Value(None)
+        );
+        assert_eq!(restored.kv.stale_value("future"), Some("yes"));
+        assert_eq!(restored.next_apply, 2);
+    }
+
+    #[test]
+    fn persisted_record_log_replays_recorder_state() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let path = tempdir.path();
+        let mut state = load_node_state(1, Some(path)).unwrap();
+        let request = RecordRequest {
+            slot: 3,
+            step: FIRST_ROUND_STEP,
+            proposal: Proposal::new(
+                HIGHEST_PRIORITY,
+                1,
+                Command::Put {
+                    key: "recorded".into(),
+                    value: "yes".into(),
+                },
+            ),
+        };
+
+        state.persist_record(&request).unwrap();
+        state
+            .recorder
+            .record(request.slot, request.step, request.proposal.clone());
+
+        let mut restored = load_node_state(1, Some(path)).unwrap();
+        let reply = restored.recorder.record(
+            request.slot,
+            FIRST_ROUND_STEP + 1,
+            Proposal::new(
+                1,
+                2,
+                Command::Put {
+                    key: "other".into(),
+                    value: "no".into(),
+                },
+            ),
+        );
+
+        assert_eq!(reply.aggregate_prior, Some(request.proposal));
+    }
+
+    #[test]
+    fn recovery_ignores_truncated_final_log_lines() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let command_log = tempdir.path().join("node-1-commands.jsonl");
+        fs::write(
+            &command_log,
+            concat!(
+                "{\"slot\":0,\"command\":{\"Put\":{\"key\":\"ok\",\"value\":\"yes\"}}}\n",
+                "{\"slot\":1,\"command\""
+            ),
+        )
+        .unwrap();
+
+        let restored = load_node_state(1, Some(tempdir.path())).unwrap();
+
+        assert_eq!(restored.kv.stale_value("ok"), Some("yes"));
+        assert_eq!(restored.next_apply, 1);
     }
 }
