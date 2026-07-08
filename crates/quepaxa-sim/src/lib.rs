@@ -1,0 +1,318 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt::Debug;
+
+use quepaxa_core::{
+    Decision, DeterministicPriorities, NodeId, PrioritySource, Proposal, ProposeError,
+    ProposerConfig, RecordReply, Recorder, Slot, Step, FIRST_ROUND_STEP,
+};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PhaseOutcome<V> {
+    Advanced { step: Step, proposal: Proposal<V> },
+    Decided(Decision<V>),
+}
+
+#[derive(Clone, Debug)]
+pub struct SimCluster<V> {
+    recorders: HashMap<NodeId, Recorder<V>>,
+    crashed: HashSet<NodeId>,
+    quorum: usize,
+}
+
+impl<V: Clone + Debug + Eq> SimCluster<V> {
+    pub fn new(ids: impl IntoIterator<Item = NodeId>) -> Self {
+        let recorders = ids
+            .into_iter()
+            .map(|id| (id, Recorder::new(id)))
+            .collect::<HashMap<_, _>>();
+        let quorum = (recorders.len() / 2) + 1;
+        Self {
+            recorders,
+            crashed: HashSet::new(),
+            quorum,
+        }
+    }
+
+    pub fn crash(&mut self, id: NodeId) {
+        if self.recorders.contains_key(&id) {
+            self.crashed.insert(id);
+        }
+    }
+
+    pub fn recover(&mut self, id: NodeId) {
+        self.crashed.remove(&id);
+    }
+
+    pub fn proposer(&self, slot: Slot, value: V, config: ProposerConfig) -> SimProposer<V> {
+        SimProposer {
+            slot,
+            step: FIRST_ROUND_STEP,
+            proposal: Proposal::new(config.highest_priority, config.proposer, value),
+            config,
+        }
+    }
+
+    fn record(
+        &mut self,
+        recorder: NodeId,
+        slot: Slot,
+        step: Step,
+        proposal: Proposal<V>,
+    ) -> Option<RecordReply<V>> {
+        if self.crashed.contains(&recorder) {
+            return None;
+        }
+        self.recorders
+            .get_mut(&recorder)
+            .map(|recorder| recorder.record(slot, step, proposal))
+    }
+
+    fn quorum(&self) -> usize {
+        self.quorum
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SimProposer<V> {
+    slot: Slot,
+    step: Step,
+    proposal: Proposal<V>,
+    config: ProposerConfig,
+}
+
+impl<V: Clone + Debug + Eq> SimProposer<V> {
+    pub fn step(&self) -> Step {
+        self.step
+    }
+
+    pub fn proposal(&self) -> &Proposal<V> {
+        &self.proposal
+    }
+
+    pub fn drive<P: PrioritySource>(
+        &mut self,
+        cluster: &mut SimCluster<V>,
+        delivery_order: &[NodeId],
+        priorities: &mut P,
+    ) -> Result<PhaseOutcome<V>, ProposeError> {
+        if self.step > self.config.step_limit {
+            return Err(ProposeError::StepLimitExceeded {
+                slot: self.slot,
+                step_limit: self.config.step_limit,
+            });
+        }
+
+        let mut replies = Vec::with_capacity(cluster.quorum());
+        let mut seen = HashSet::with_capacity(cluster.quorum());
+        let round = self.step / 4;
+        let phase = self.step % 4;
+
+        for recorder in delivery_order {
+            if !seen.insert(*recorder) {
+                continue;
+            }
+
+            let mut proposal = self.proposal.clone();
+            if phase == 0 && (self.step > FIRST_ROUND_STEP || !self.is_leader()) {
+                proposal.priority = priorities.priority(round, self.config.proposer, *recorder);
+            }
+
+            if let Some(reply) = cluster.record(*recorder, self.slot, self.step, proposal) {
+                replies.push(reply);
+            }
+
+            if replies.len() == cluster.quorum() {
+                break;
+            }
+        }
+
+        if replies.len() < cluster.quorum() {
+            return Err(ProposeError::NotEnoughLiveRecorders {
+                live: replies.len(),
+                quorum: cluster.quorum(),
+            });
+        }
+
+        if replies.iter().all(|reply| reply.step == self.step) {
+            match phase {
+                0 => {
+                    if let Some(fast_path) =
+                        unanimous_first_with_priority(&replies, self.config.highest_priority)
+                    {
+                        return Ok(PhaseOutcome::Decided(Decision {
+                            slot: self.slot,
+                            value: fast_path.value,
+                            decided_by: self.config.proposer,
+                            step: self.step,
+                            fast_path: true,
+                        }));
+                    }
+                    self.proposal = best_first(&replies)
+                        .ok_or(ProposeError::MissingProposal { step: self.step })?;
+                }
+                1 => {}
+                2 => {
+                    let best = best_prior(&replies)
+                        .ok_or(ProposeError::MissingProposal { step: self.step })?;
+                    if self.proposal == best {
+                        return Ok(PhaseOutcome::Decided(Decision {
+                            slot: self.slot,
+                            value: self.proposal.value.clone(),
+                            decided_by: self.config.proposer,
+                            step: self.step,
+                            fast_path: false,
+                        }));
+                    }
+                }
+                3 => {
+                    self.proposal = best_prior(&replies)
+                        .ok_or(ProposeError::MissingProposal { step: self.step })?;
+                }
+                _ => unreachable!("phase is step modulo 4"),
+            }
+            self.step += 1;
+        } else if let Some(reply) = replies
+            .iter()
+            .filter(|reply| reply.step > self.step)
+            .max_by_key(|reply| reply.step)
+        {
+            self.step = reply.step;
+            self.proposal = reply
+                .first_current
+                .clone()
+                .ok_or(ProposeError::MissingProposal { step: self.step })?;
+        } else {
+            self.step += 1;
+        }
+
+        Ok(PhaseOutcome::Advanced {
+            step: self.step,
+            proposal: self.proposal.clone(),
+        })
+    }
+
+    fn is_leader(&self) -> bool {
+        self.config.leader == Some(self.config.proposer)
+    }
+}
+
+pub fn drive_until_decided<V: Clone + Debug + Eq>(
+    proposer: &mut SimProposer<V>,
+    cluster: &mut SimCluster<V>,
+    delivery_order: &[NodeId],
+) -> Result<Decision<V>, ProposeError> {
+    let mut priorities = DeterministicPriorities::new(1024);
+    while proposer.step <= proposer.config.step_limit {
+        if let PhaseOutcome::Decided(decision) =
+            proposer.drive(cluster, delivery_order, &mut priorities)?
+        {
+            return Ok(decision);
+        }
+    }
+
+    Err(ProposeError::StepLimitExceeded {
+        slot: proposer.slot,
+        step_limit: proposer.config.step_limit,
+    })
+}
+
+fn best_first<V: Clone + Eq>(replies: &[RecordReply<V>]) -> Option<Proposal<V>> {
+    replies
+        .iter()
+        .filter_map(|reply| reply.first_current.clone())
+        .max()
+}
+
+fn best_prior<V: Clone + Eq>(replies: &[RecordReply<V>]) -> Option<Proposal<V>> {
+    replies
+        .iter()
+        .filter_map(|reply| reply.aggregate_prior.clone())
+        .max()
+}
+
+fn unanimous_first_with_priority<V: Clone + Eq>(
+    replies: &[RecordReply<V>],
+    priority: u64,
+) -> Option<Proposal<V>> {
+    let first = replies.first()?.first_current.as_ref()?;
+    if first.priority != priority {
+        return None;
+    }
+    if replies
+        .iter()
+        .all(|reply| reply.first_current.as_ref() == Some(first))
+    {
+        Some(first.clone())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_proposers_decide_same_value_under_reordered_delivery() {
+        let mut cluster = SimCluster::new([1, 2, 3]);
+        let mut a = cluster.proposer(0, "a", ProposerConfig::new(1, Some(99)));
+        let mut b = cluster.proposer(0, "b", ProposerConfig::new(2, Some(99)));
+        let mut priorities = DeterministicPriorities::new(32);
+
+        a.drive(&mut cluster, &[1, 2], &mut priorities).unwrap();
+        b.drive(&mut cluster, &[2, 3], &mut priorities).unwrap();
+        a.drive(&mut cluster, &[3, 1], &mut priorities).unwrap();
+        b.drive(&mut cluster, &[1, 2], &mut priorities).unwrap();
+
+        let a_decision = drive_until_decided(&mut a, &mut cluster, &[1, 2, 3]).unwrap();
+        let b_decision = drive_until_decided(&mut b, &mut cluster, &[3, 2, 1]).unwrap();
+
+        assert_eq!(a_decision.value, b_decision.value);
+    }
+
+    #[test]
+    fn dropped_minority_does_not_block_decision() {
+        let mut cluster = SimCluster::new([1, 2, 3]);
+        let mut proposer = cluster.proposer(7, "value", ProposerConfig::new(1, Some(1)));
+
+        let decision = drive_until_decided(&mut proposer, &mut cluster, &[1, 2]).unwrap();
+
+        assert_eq!(decision.value, "value");
+    }
+
+    #[test]
+    fn crashed_majority_blocks_decision() {
+        let mut cluster = SimCluster::new([1, 2, 3]);
+        cluster.crash(2);
+        cluster.crash(3);
+        let mut proposer = cluster.proposer(9, "value", ProposerConfig::new(1, Some(1)));
+        let mut priorities = DeterministicPriorities::new(32);
+
+        let error = proposer
+            .drive(&mut cluster, &[1, 2, 3], &mut priorities)
+            .unwrap_err();
+
+        assert_eq!(
+            error,
+            ProposeError::NotEnoughLiveRecorders { live: 1, quorum: 2 }
+        );
+    }
+
+    #[test]
+    fn drive_until_decided_respects_step_limit() {
+        let mut cluster = SimCluster::new([1, 2, 3]);
+        let mut config = ProposerConfig::new(1, Some(99));
+        config.step_limit = FIRST_ROUND_STEP;
+        let mut proposer = cluster.proposer(10, "value", config);
+
+        let error = drive_until_decided(&mut proposer, &mut cluster, &[1, 2, 3]).unwrap_err();
+
+        assert_eq!(
+            error,
+            ProposeError::StepLimitExceeded {
+                slot: 10,
+                step_limit: FIRST_ROUND_STEP
+            }
+        );
+    }
+}

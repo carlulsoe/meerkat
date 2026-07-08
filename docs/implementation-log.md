@@ -47,3 +47,33 @@ Review:
 Commit:
 
 - Pending until this log update is committed.
+
+## 2026-07-08 - Milestone 2: Deterministic QuePaxa Simulator
+
+Scope:
+
+- Added `quepaxa-sim` to the workspace.
+- Implemented `SimCluster` over in-memory `Recorder` instances.
+- Implemented `SimProposer`, a phase-at-a-time proposer state machine that can be driven with explicit recorder delivery orders.
+- Added deterministic simulation support for:
+  - reordered delivery between concurrent proposers
+  - dropped minority delivery
+  - crashed-majority failure
+- Kept simulator logic separate from the HTTP node so protocol safety scenarios can be exercised without networking.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+- Accepted and fixed earlier finding:
+  - `drive_until_decided` now respects `ProposerConfig::step_limit`.
+
+Commit:
+
+- Pending until this log update is committed.

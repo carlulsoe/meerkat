@@ -898,6 +898,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "quepaxa-sim"
+version = "0.1.0"
+dependencies = [
+ "quepaxa-core",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"

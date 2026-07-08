@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/quepaxa-core",
+    "crates/quepaxa-sim",
     "crates/meerkat-log",
     "crates/meerkat-kv",
     "crates/meerkat-node",
@@ -11,4 +12,3 @@ resolver = "2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://example.invalid/meerkat"
-
