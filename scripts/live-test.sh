@@ -121,6 +121,21 @@ curl -fsS \
   -H "x-meerkat-timestamp-ms: $ROTATION_TS" \
   -H "x-meerkat-signature: $ROTATION_SIG" \
   "http://127.0.0.1:7201/decisions/0" >"$LOG_DIR/decisions-with-rotated-key.out"
+python3 - <<'PY' >"$LOG_DIR/oversized-command.json"
+import json
+
+print(json.dumps({
+    "request_id": "oversized-live-test",
+    "command": {"Put": {"key": "oversized", "value": "x" * (1024 * 1024 + 1)}},
+}))
+PY
+OVERSIZED_STATUS="$(curl -sS -o "$LOG_DIR/oversized-command.out" -w "%{http_code}" \
+  -H "x-meerkat-client-token: $CLIENT_TOKEN" \
+  -H "content-type: application/json" \
+  --data-binary @"$LOG_DIR/oversized-command.json" \
+  "http://127.0.0.1:7201/command" || true)"
+test "$OVERSIZED_STATUS" = "413"
+test "$("$BIN" stale-get --node http://127.0.0.1:7201 oversized)" = 'None'
 
 "$BIN" put --node http://127.0.0.1:7201 alpha one | tee "$LOG_DIR/put.out"
 "$BIN" get --node http://127.0.0.1:7202 alpha | tee "$LOG_DIR/get.out"

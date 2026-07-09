@@ -9,7 +9,7 @@ use meerkat_kv::{Command, LeaseGuard, RequestId, TxnCommand};
 use meerkat_node::{
     fetch_health, load_cluster_manifest, parse_peer, read_cluster_manifest, read_stale,
     reload_cluster, serve, submit_to_any, write_cluster_manifest, ClusterMember, NodeConfig,
-    Placement,
+    Placement, DEFAULT_MAX_CLIENT_REQUEST_BYTES, DEFAULT_MAX_PEER_REQUEST_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -43,6 +43,18 @@ enum Commands {
         node_signing_key: String,
         #[arg(long = "peer-signing-key")]
         peer_signing_keys: Vec<String>,
+        #[arg(
+            long,
+            env = "MEERKAT_MAX_CLIENT_REQUEST_BYTES",
+            default_value_t = DEFAULT_MAX_CLIENT_REQUEST_BYTES
+        )]
+        max_client_request_bytes: usize,
+        #[arg(
+            long,
+            env = "MEERKAT_MAX_PEER_REQUEST_BYTES",
+            default_value_t = DEFAULT_MAX_PEER_REQUEST_BYTES
+        )]
+        max_peer_request_bytes: usize,
         #[arg(long)]
         data_dir: Option<PathBuf>,
         #[arg(long)]
@@ -178,6 +190,8 @@ async fn main() -> Result<()> {
             client_token,
             node_signing_key,
             peer_signing_keys,
+            max_client_request_bytes,
+            max_peer_request_bytes,
             data_dir,
             cluster_config,
             peers,
@@ -212,6 +226,8 @@ async fn main() -> Result<()> {
                     client_token,
                     node_signing_key,
                     peer_signing_keys,
+                    max_client_request_bytes,
+                    max_peer_request_bytes,
                     data_dir,
                     cluster_config_path,
                     peers,

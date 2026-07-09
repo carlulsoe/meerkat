@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::convert::Infallible;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
@@ -10,10 +11,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{header::CONTENT_TYPE, HeaderMap};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{get, post, MethodRouter};
 use axum::{Json, Router};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use hmac::{Hmac, Mac};
@@ -28,6 +29,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use tokio::sync::Mutex;
+use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -39,6 +41,9 @@ const DECISION_BATCH_LIMIT: usize = 256;
 const CATCH_UP_BATCH_LIMIT: usize = 1024;
 const SNAPSHOT_INTERVAL: Slot = 8;
 const PEER_SIGNATURE_WINDOW: Duration = Duration::from_secs(5 * 60);
+const PEER_REQUEST_HEADROOM_BYTES: usize = 64 * 1024;
+pub const DEFAULT_MAX_CLIENT_REQUEST_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_MAX_PEER_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Peer {
@@ -79,6 +84,8 @@ pub struct NodeConfig {
     pub client_token: String,
     pub node_signing_key: String,
     pub peer_signing_keys: HashMap<NodeId, Vec<String>>,
+    pub max_client_request_bytes: usize,
+    pub max_peer_request_bytes: usize,
     pub data_dir: Option<PathBuf>,
     pub cluster_config_path: Option<PathBuf>,
     pub peers: Vec<Peer>,
@@ -221,14 +228,23 @@ impl AppState {
     }
 
     pub fn router(self) -> Router {
+        let config = self.config();
+        let max_client_request_bytes = config.max_client_request_bytes;
+        let max_peer_request_bytes = config.max_peer_request_bytes;
         Router::new()
             .route("/health", get(health))
-            .route("/record", post(record))
-            .route("/command", post(command))
-            .route("/command/local", post(command_local))
-            .route("/apply", post(apply))
+            .route("/record", limited(post(record), max_peer_request_bytes))
+            .route("/command", limited(post(command), max_client_request_bytes))
+            .route(
+                "/command/local",
+                limited(post(command_local), max_peer_request_bytes),
+            )
+            .route("/apply", limited(post(apply), max_peer_request_bytes))
             .route("/decisions/{from}", get(decisions))
-            .route("/admin/reload-cluster", post(reload_cluster_handler))
+            .route(
+                "/admin/reload-cluster",
+                limited(post(reload_cluster_handler), max_peer_request_bytes),
+            )
             .route("/stale/{key}", get(stale_get))
             .layer(TraceLayer::new_for_http())
             .with_state(self)
@@ -773,6 +789,18 @@ impl AppState {
     }
 }
 
+fn limited<T>(
+    route: MethodRouter<T, Infallible>,
+    max_request_bytes: usize,
+) -> MethodRouter<T, Infallible>
+where
+    T: Clone + Send + Sync + 'static,
+{
+    route
+        .layer::<_, Infallible>(DefaultBodyLimit::max(max_request_bytes))
+        .layer::<_, Infallible>(RequestBodyLimitLayer::new(max_request_bytes))
+}
+
 impl NodeState {
     fn decisions_since(&self, from: Slot, limit: usize) -> DecisionBatch {
         let mut decisions = BTreeMap::new();
@@ -1241,6 +1269,18 @@ fn validate_node_config(config: &NodeConfig) -> Result<()> {
     }
     if config.cluster_token.trim().is_empty() || config.client_token.trim().is_empty() {
         bail!("cluster token and client token must be non-empty");
+    }
+    if config.max_client_request_bytes == 0 || config.max_peer_request_bytes == 0 {
+        bail!("max request bytes must be greater than zero");
+    }
+    let minimum_peer_limit = config
+        .max_client_request_bytes
+        .checked_add(PEER_REQUEST_HEADROOM_BYTES)
+        .ok_or_else(|| anyhow!("max client request bytes is too large"))?;
+    if config.max_peer_request_bytes < minimum_peer_limit {
+        bail!(
+            "max peer request bytes must be at least {PEER_REQUEST_HEADROOM_BYTES} bytes larger than max client request bytes"
+        );
     }
     let remote_peers = config
         .peers
@@ -2130,6 +2170,8 @@ mod tests {
             client_token: "client".into(),
             node_signing_key: "node-1-key".into(),
             peer_signing_keys: signing_keys(&[(2, "node-2-key")]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: None,
             peers: vec![
@@ -2187,6 +2229,8 @@ mod tests {
             client_token: "client".into(),
             node_signing_key: "node-1-key".into(),
             peer_signing_keys: signing_keys(&[(2, "node-2-key")]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: None,
             peers: vec![
@@ -2308,6 +2352,8 @@ mod tests {
             client_token: "client".into(),
             node_signing_key: String::new(),
             peer_signing_keys: HashMap::new(),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: None,
             peers: vec![Peer {
@@ -2317,6 +2363,96 @@ mod tests {
         });
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_zero_request_body_limit() {
+        let result = AppState::new(NodeConfig {
+            id: 1,
+            leader: Some(1),
+            cluster_generation: 0,
+            hedge_delay: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            node_signing_key: String::new(),
+            peer_signing_keys: HashMap::new(),
+            max_client_request_bytes: 0,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
+            data_dir: None,
+            cluster_config_path: None,
+            peers: vec![Peer {
+                id: 1,
+                url: "http://127.0.0.1:1".into(),
+            }],
+        });
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_peer_body_limit_without_envelope_headroom() {
+        let result = AppState::new(NodeConfig {
+            id: 1,
+            leader: Some(1),
+            cluster_generation: 0,
+            hedge_delay: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            node_signing_key: String::new(),
+            peer_signing_keys: HashMap::new(),
+            max_client_request_bytes: 1024,
+            max_peer_request_bytes: 1024 + PEER_REQUEST_HEADROOM_BYTES - 1,
+            data_dir: None,
+            cluster_config_path: None,
+            peers: vec![Peer {
+                id: 1,
+                url: "http://127.0.0.1:1".into(),
+            }],
+        });
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn oversized_client_request_is_rejected_before_apply() {
+        let state = AppState::new(NodeConfig {
+            id: 1,
+            leader: Some(1),
+            cluster_generation: 0,
+            hedge_delay: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            node_signing_key: String::new(),
+            peer_signing_keys: HashMap::new(),
+            max_client_request_bytes: 64,
+            max_peer_request_bytes: 64 + PEER_REQUEST_HEADROOM_BYTES,
+            data_dir: None,
+            cluster_config_path: None,
+            peers: vec![Peer {
+                id: 1,
+                url: "http://127.0.0.1:1".into(),
+            }],
+        })
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = format!("http://{}", listener.local_addr().unwrap());
+        let server_state = state.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, server_state.router()).await.unwrap();
+        });
+
+        let response = Client::new()
+            .post(format!("{node}/command"))
+            .header("x-meerkat-client-token", "client")
+            .header("content-type", "application/json")
+            .body("x".repeat(1024))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(state.inner.lock().await.next_apply, 0);
+        server.abort();
     }
 
     #[test]
@@ -2546,6 +2682,8 @@ mod tests {
             client_token: "client".into(),
             node_signing_key: "node-1-key".into(),
             peer_signing_keys: signing_keys(&[(2, "node-2-key")]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: Some(path.clone()),
             peers: vec![
@@ -2629,6 +2767,8 @@ mod tests {
             client_token: "client".into(),
             node_signing_key: String::new(),
             peer_signing_keys: HashMap::new(),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: Some(path),
             peers: vec![Peer {
@@ -2682,6 +2822,8 @@ mod tests {
             client_token: "client".into(),
             node_signing_key: "node-1-key".into(),
             peer_signing_keys: signing_keys(&[(2, "node-2-key")]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: Some(path),
             peers: vec![
@@ -2925,6 +3067,8 @@ mod tests {
             client_token: "client".into(),
             node_signing_key: "node-1-key".into(),
             peer_signing_keys: signing_keys(&[(2, "node-2-key")]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: None,
             peers: vec![
@@ -2970,6 +3114,8 @@ mod tests {
             client_token: "client".into(),
             node_signing_key: "node-2-key".into(),
             peer_signing_keys: signing_keys(&[(1, "node-1-key")]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: None,
             peers: vec![
@@ -3009,6 +3155,8 @@ mod tests {
             client_token: "client".into(),
             node_signing_key: "node-1-key".into(),
             peer_signing_keys: signing_keys(&[(2, "node-2-key"), (3, "node-3-key")]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: None,
             peers: vec![
@@ -3059,6 +3207,8 @@ mod tests {
             client_token: "client".into(),
             node_signing_key: "node-2-key".into(),
             peer_signing_keys: signing_keys(&[(1, "node-1-key"), (3, "node-3-key")]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: None,
             peers: vec![

@@ -36,6 +36,7 @@ Status:
   - [x] P7a: Configured node identity binding for peer-only RPCs.
   - [x] P7b: HMAC-signed peer RPCs with timestamp replay window.
   - [x] P7c: Peer signing key rotation keyrings.
+  - [x] P7d: Configurable HTTP request body limits.
 - [ ] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
 - [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
 
@@ -502,6 +503,37 @@ Proof:
 
 Review:
 
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P7d: HTTP Request Body Limits
+
+Scope:
+
+- Added node-level client and peer/admin request body limit policies.
+- Exposed `--max-client-request-bytes` / `MEERKAT_MAX_CLIENT_REQUEST_BYTES` and `--max-peer-request-bytes` / `MEERKAT_MAX_PEER_REQUEST_BYTES` for deployment-specific request caps.
+- Applied the configured caps through route-specific Axum extractor limits and tower-http request body limits.
+- Rejected zero-byte request limits during node configuration validation.
+- Required the peer/admin cap to leave protocol-envelope headroom above the client cap so accepted client commands can still be wrapped for peer replication.
+- Added focused coverage proving an oversized client request returns `413 Payload Too Large` and does not advance the applied log.
+- Added focused coverage rejecting a peer cap without enough client-envelope headroom.
+- Extended the live test so an oversized `/command` request is rejected before normal client traffic.
+- Documented the request cap and operator override in the README.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Accepted finding: applying one global body cap to both client `/command` and larger peer protocol envelopes could let a client request pass the edge cap but fail internal replication. Fixed by splitting client and peer/admin caps and validating explicit envelope headroom.
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
