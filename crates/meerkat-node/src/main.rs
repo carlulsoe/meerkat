@@ -6,7 +6,8 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use meerkat_kv::{Command, LeaseGuard, RequestId, TxnCommand};
 use meerkat_node::{
-    fetch_health, load_cluster_manifest, parse_peer, read_stale, serve, submit_to_any, NodeConfig,
+    fetch_health, load_cluster_manifest, parse_peer, read_cluster_manifest, read_stale, serve,
+    submit_to_any, write_cluster_manifest, ClusterMember, NodeConfig, Placement,
 };
 
 #[derive(Debug, Parser)]
@@ -110,6 +111,36 @@ enum Commands {
     Health {
         #[arg(long)]
         node: String,
+    },
+    ClusterShow {
+        #[arg(long)]
+        cluster_config: PathBuf,
+    },
+    ClusterJoin {
+        #[arg(long)]
+        cluster_config: PathBuf,
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        region: Option<String>,
+        #[arg(long)]
+        zone: Option<String>,
+    },
+    ClusterRemove {
+        #[arg(long)]
+        cluster_config: PathBuf,
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        leader: Option<u64>,
+    },
+    ClusterSetLeader {
+        #[arg(long)]
+        cluster_config: PathBuf,
+        #[arg(long)]
+        leader: u64,
     },
 }
 
@@ -354,6 +385,58 @@ async fn main() -> Result<()> {
             println!("{:#?}", fetch_health(&node).await?);
             Ok(())
         }
+        Commands::ClusterShow { cluster_config } => {
+            let manifest = read_cluster_manifest(cluster_config)?;
+            manifest.validate_static()?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+            Ok(())
+        }
+        Commands::ClusterJoin {
+            cluster_config,
+            id,
+            url,
+            region,
+            zone,
+        } => {
+            let mut manifest = read_cluster_manifest(&cluster_config)?;
+            manifest.add_member(ClusterMember {
+                id,
+                url,
+                placement: placement_from_args(region, zone),
+            })?;
+            write_cluster_manifest(&cluster_config, &manifest)?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+            Ok(())
+        }
+        Commands::ClusterRemove {
+            cluster_config,
+            id,
+            leader,
+        } => {
+            let mut manifest = read_cluster_manifest(&cluster_config)?;
+            manifest.remove_member(id, leader)?;
+            write_cluster_manifest(&cluster_config, &manifest)?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+            Ok(())
+        }
+        Commands::ClusterSetLeader {
+            cluster_config,
+            leader,
+        } => {
+            let mut manifest = read_cluster_manifest(&cluster_config)?;
+            manifest.set_leader(leader)?;
+            write_cluster_manifest(&cluster_config, &manifest)?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+            Ok(())
+        }
+    }
+}
+
+fn placement_from_args(region: Option<String>, zone: Option<String>) -> Option<Placement> {
+    if region.is_none() && zone.is_none() {
+        None
+    } else {
+        Some(Placement { region, zone })
     }
 }
 

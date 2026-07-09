@@ -36,20 +36,20 @@ cat >"$CLUSTER_CONFIG" <<JSON
       "id": 1,
       "url": "http://127.0.0.1:7201",
       "placement": { "region": "local", "zone": "a" }
-    },
-    {
-      "id": 2,
-      "url": "http://127.0.0.1:7202",
-      "placement": { "region": "local", "zone": "b" }
-    },
-    {
-      "id": 3,
-      "url": "http://127.0.0.1:7203",
-      "placement": { "region": "local", "zone": "c" }
     }
   ]
 }
 JSON
+"$BIN" cluster-join --cluster-config "$CLUSTER_CONFIG" --id 2 --url http://127.0.0.1:7202 --region local --zone b >"$LOG_DIR/cluster-join-2.out"
+"$BIN" cluster-join --cluster-config "$CLUSTER_CONFIG" --id 3 --url http://127.0.0.1:7203 --region local --zone c >"$LOG_DIR/cluster-join-3.out"
+"$BIN" cluster-join --cluster-config "$CLUSTER_CONFIG" --id 4 --url http://127.0.0.1:7204 --region local --zone d >"$LOG_DIR/cluster-join-4.out"
+"$BIN" cluster-remove --cluster-config "$CLUSTER_CONFIG" --id 4 >"$LOG_DIR/cluster-remove-4.out"
+"$BIN" cluster-show --cluster-config "$CLUSTER_CONFIG" | tee "$LOG_DIR/cluster-show.out" >/dev/null
+grep -q '"id": 3' "$LOG_DIR/cluster-show.out"
+if grep -q '"id": 4' "$LOG_DIR/cluster-show.out"; then
+  echo "removed member still present in cluster manifest" >&2
+  exit 1
+fi
 
 RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node1" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node1.log" 2>&1 &
 PID1="$!"

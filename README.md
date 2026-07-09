@@ -98,6 +98,18 @@ target/debug/meerkat-node stale-get --node http://127.0.0.1:7201 alpha
 Peer URLs must use HTTPS unless they are loopback HTTP URLs for local development.
 Token comparison is constant-time, but the token scheme is still a development mechanism rather than full production identity.
 
+Manage future starts from a manifest:
+
+```bash
+target/debug/meerkat-node cluster-show --cluster-config .data/cluster.json
+target/debug/meerkat-node cluster-join --cluster-config .data/cluster.json \
+  --id 4 --url https://node4.internal:7204 --region us-east --zone us-east-1a
+target/debug/meerkat-node cluster-remove --cluster-config .data/cluster.json --id 4
+target/debug/meerkat-node cluster-set-leader --cluster-config .data/cluster.json --leader 2
+```
+
+These commands atomically replace the manifest after validation. Running nodes do not hot-reload membership yet, and consensus-level membership epochs are still part of the remaining P6 work.
+
 Lease-guarded writes require the current replicated lease holder and epoch to match the supplied guard. A failed lease guard does not mutate the target key and fails the surrounding transaction when used through `txn`.
 
 With `--data-dir`, each node writes checksummed JSONL command and recorder logs, periodically writes an atomic checksummed node snapshot, compacts the command log after successful snapshots, and restores from snapshot plus any remaining log tail on restart. Older raw JSON records are still accepted during replay for local upgrade compatibility.

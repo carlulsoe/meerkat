@@ -29,6 +29,7 @@ Status:
   - [x] P5c: Model-based serializability coverage for KV, leases, transactions, and request IDs.
 - [ ] P6: Membership reconfiguration, bootstrap/join/remove flows, and placement hooks.
   - [x] P6a: Static cluster manifest bootstrap with placement metadata.
+  - [x] P6b: Validated manifest join/remove/leader workflows with atomic persistence.
 - [ ] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
 - [ ] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
 - [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
@@ -330,6 +331,34 @@ Proof:
 Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P6b: Manifest Join Remove Workflows
+
+Scope:
+
+- Added reusable manifest read/write helpers with validation and same-directory atomic replacement.
+- Added validated manifest mutation helpers for adding members, removing members, and changing the configured leader.
+- Added `cluster-show`, `cluster-join`, `cluster-remove`, and `cluster-set-leader` CLI commands for future-start membership workflows.
+- Guarded removal of the current leader so operators must choose a replacement leader.
+- Extended the live test to build the boot manifest through join/remove commands before starting the three-node cluster.
+- Documented the manifest management workflow and the remaining limitation that running nodes do not hot-reload membership yet.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Accepted finding: filename-only manifest paths like `cluster.json` were installed and then reported failure because parent-directory sync tried to open an empty parent path. Fixed by treating an empty parent as `.` and adding coverage.
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:

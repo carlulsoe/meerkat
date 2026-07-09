@@ -1121,6 +1121,11 @@ fn sync_parent_dir(path: &FsPath) -> Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
+    let parent = if parent.as_os_str().is_empty() {
+        FsPath::new(".")
+    } else {
+        parent
+    };
     fs::File::open(parent)
         .with_context(|| format!("open parent dir {}", parent.display()))?
         .sync_all()
@@ -1151,26 +1156,55 @@ pub fn parse_peer(raw: &str) -> Result<Peer> {
     })
 }
 
+pub fn read_cluster_manifest(path: impl AsRef<FsPath>) -> Result<ClusterManifest> {
+    let path = path.as_ref();
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("read cluster manifest {}", path.display()))?;
+    serde_json::from_str::<ClusterManifest>(&raw)
+        .with_context(|| format!("parse cluster manifest {}", path.display()))
+}
+
+pub fn write_cluster_manifest(path: impl AsRef<FsPath>, manifest: &ClusterManifest) -> Result<()> {
+    manifest.validate_static()?;
+    let path = path.as_ref();
+    let temp_path = path.with_extension("json.tmp");
+    {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&temp_path)
+            .with_context(|| format!("open cluster manifest temp {}", temp_path.display()))?;
+        serde_json::to_writer_pretty(&mut file, manifest)
+            .with_context(|| format!("write cluster manifest {}", temp_path.display()))?;
+        writeln!(file)
+            .with_context(|| format!("finish cluster manifest {}", temp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync cluster manifest temp {}", temp_path.display()))?;
+    }
+    fs::rename(&temp_path, path).with_context(|| {
+        format!(
+            "install cluster manifest {} over {}",
+            temp_path.display(),
+            path.display()
+        )
+    })?;
+    sync_parent_dir(path)
+}
+
 pub fn load_cluster_manifest(
     path: impl AsRef<FsPath>,
     local_id: NodeId,
 ) -> Result<(Option<NodeId>, Vec<Peer>)> {
-    let path = path.as_ref();
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("read cluster manifest {}", path.display()))?;
-    let manifest = serde_json::from_str::<ClusterManifest>(&raw)
-        .with_context(|| format!("parse cluster manifest {}", path.display()))?;
+    let manifest = read_cluster_manifest(path)?;
     let peers = manifest.peers_for_node(local_id)?;
     Ok((manifest.leader, peers))
 }
 
 impl ClusterManifest {
-    pub fn peers_for_node(&self, local_id: NodeId) -> Result<Vec<Peer>> {
+    pub fn validate_static(&self) -> Result<()> {
         if self.members.is_empty() {
             bail!("cluster manifest needs at least one member");
-        }
-        if !self.members.iter().any(|member| member.id == local_id) {
-            bail!("cluster manifest must include this node id {local_id}");
         }
         if let Some(leader) = self.leader {
             if !self.members.iter().any(|member| member.id == leader) {
@@ -1179,19 +1213,76 @@ impl ClusterManifest {
         }
 
         let mut member_ids = HashSet::with_capacity(self.members.len());
-        let mut peers = Vec::with_capacity(self.members.len());
         for member in &self.members {
             if !member_ids.insert(member.id) {
                 bail!("duplicate cluster member id {}", member.id);
             }
             validate_peer_url(&member.url)?;
             validate_placement(member)?;
-            peers.push(Peer {
+        }
+        Ok(())
+    }
+
+    pub fn peers_for_node(&self, local_id: NodeId) -> Result<Vec<Peer>> {
+        self.validate_static()?;
+        if !self.members.iter().any(|member| member.id == local_id) {
+            bail!("cluster manifest must include this node id {local_id}");
+        }
+
+        Ok(self
+            .members
+            .iter()
+            .map(|member| Peer {
                 id: member.id,
                 url: member.url.trim_end_matches('/').to_string(),
-            });
+            })
+            .collect())
+    }
+
+    pub fn add_member(&mut self, mut member: ClusterMember) -> Result<()> {
+        if self.members.iter().any(|current| current.id == member.id) {
+            bail!("cluster member {} already exists", member.id);
         }
-        Ok(peers)
+        member.url = member.url.trim_end_matches('/').to_string();
+        self.members.push(member);
+        self.validate_static()
+    }
+
+    pub fn remove_member(&mut self, id: NodeId, replacement_leader: Option<NodeId>) -> Result<()> {
+        let index = self
+            .members
+            .iter()
+            .position(|member| member.id == id)
+            .ok_or_else(|| anyhow!("cluster member {id} does not exist"))?;
+        if self.members.len() == 1 {
+            bail!("cannot remove the last cluster member");
+        }
+        if self.leader == Some(id) && replacement_leader.is_none() {
+            bail!("removing the current leader requires a replacement leader");
+        }
+        if let Some(replacement_leader) = replacement_leader {
+            if replacement_leader == id
+                || !self
+                    .members
+                    .iter()
+                    .any(|member| member.id == replacement_leader)
+            {
+                bail!("replacement leader {replacement_leader} is not a remaining member");
+            }
+        }
+
+        self.members.remove(index);
+        if self.leader == Some(id) {
+            self.leader = replacement_leader;
+        } else if let Some(replacement_leader) = replacement_leader {
+            self.leader = Some(replacement_leader);
+        }
+        self.validate_static()
+    }
+
+    pub fn set_leader(&mut self, leader: NodeId) -> Result<()> {
+        self.leader = Some(leader);
+        self.validate_static()
     }
 }
 
@@ -1734,6 +1825,87 @@ mod tests {
         };
 
         assert!(manifest.peers_for_node(1).is_err());
+    }
+
+    #[test]
+    fn cluster_manifest_add_remove_round_trip_uses_valid_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cluster.json");
+        let mut manifest = ClusterManifest {
+            leader: Some(1),
+            members: vec![ClusterMember {
+                id: 1,
+                url: "http://127.0.0.1:7201/".into(),
+                placement: None,
+            }],
+        };
+
+        manifest
+            .add_member(ClusterMember {
+                id: 2,
+                url: "http://127.0.0.1:7202/".into(),
+                placement: Some(Placement {
+                    region: Some("local".into()),
+                    zone: Some("b".into()),
+                }),
+            })
+            .unwrap();
+        write_cluster_manifest(&path, &manifest).unwrap();
+
+        let mut restored = read_cluster_manifest(&path).unwrap();
+        assert_eq!(
+            restored.peers_for_node(2).unwrap(),
+            vec![
+                Peer {
+                    id: 1,
+                    url: "http://127.0.0.1:7201".into(),
+                },
+                Peer {
+                    id: 2,
+                    url: "http://127.0.0.1:7202".into(),
+                },
+            ]
+        );
+
+        restored.remove_member(2, None).unwrap();
+        assert_eq!(restored.members.len(), 1);
+        assert_eq!(restored.leader, Some(1));
+    }
+
+    #[test]
+    fn cluster_manifest_remove_current_leader_requires_replacement() {
+        let mut manifest = ClusterManifest {
+            leader: Some(1),
+            members: vec![
+                ClusterMember {
+                    id: 1,
+                    url: "http://127.0.0.1:7201".into(),
+                    placement: None,
+                },
+                ClusterMember {
+                    id: 2,
+                    url: "http://127.0.0.1:7202".into(),
+                    placement: None,
+                },
+            ],
+        };
+
+        assert!(manifest.remove_member(1, None).is_err());
+        manifest.remove_member(1, Some(2)).unwrap();
+        assert_eq!(manifest.leader, Some(2));
+        assert_eq!(
+            manifest
+                .members
+                .iter()
+                .map(|member| member.id)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn sync_parent_dir_accepts_filename_only_paths() {
+        sync_parent_dir(FsPath::new("cluster.json")).unwrap();
     }
 
     #[test]
