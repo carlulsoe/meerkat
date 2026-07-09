@@ -73,6 +73,24 @@ Commit:
 
 - Pending until this log update is committed.
 
+## 2026-07-09 - Skipped-Step Prior Formal Check
+
+Scope:
+
+- Added a unit test showing a skipped recorder step does not feed stale prior state into phase-2 selection.
+- Added a Kani harness that drives skipped `IntervalSummaryRegister` replies into `phase_two_decision` and proves the stale prior path returns `MissingProposal` instead of a decision.
+- Moved the skipped-step stale-prior property from planned to current verification coverage.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p quepaxa-core`
+- `scripts/verify-formal.sh`
+
+Commit:
+
+- Pending until this log update is committed.
+
 ## 2026-07-09 - Catch-Up Adoption Formal Check
 
 Scope:

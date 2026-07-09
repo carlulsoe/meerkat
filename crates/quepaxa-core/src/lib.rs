@@ -677,6 +677,32 @@ mod tests {
 
         assert_eq!(catch_up, Some((FIRST_ROUND_STEP + 2, higher)));
     }
+
+    #[test]
+    fn skipped_step_prior_does_not_feed_phase_two_decision() {
+        let stale = Proposal::new(9, 1, "stale");
+        let working = Proposal::new(5, 2, "working");
+        let mut isr = IntervalSummaryRegister::default();
+
+        isr.record(FIRST_ROUND_STEP, stale);
+        let reply = isr.record(FIRST_ROUND_STEP + 2, working.clone());
+        let replies = vec![RecordReply {
+            recorder: 1,
+            step: reply.0,
+            first_current: reply.1,
+            aggregate_prior: reply.2,
+        }];
+        let config = ProposerConfig::new(2, Some(1));
+
+        let decision = phase_two_decision(8, FIRST_ROUND_STEP + 2, &working, &config, &replies);
+
+        assert_eq!(
+            decision,
+            Err(ProposeError::MissingProposal {
+                step: FIRST_ROUND_STEP + 2
+            })
+        );
+    }
 }
 
 #[cfg(kani)]
@@ -895,6 +921,48 @@ mod verification {
             }
             Err(_) => unreachable!("catch-up only reports missing first-current proposals"),
         }
+    }
+
+    fn skipped_step_reply(
+        start_step: Step,
+        skipped_step: Step,
+        stale: Proposal<u8>,
+        working: Proposal<u8>,
+        recorder: NodeId,
+    ) -> RecordReply<u8> {
+        let mut isr = IntervalSummaryRegister::default();
+        isr.record(start_step, stale);
+        let (step, first_current, aggregate_prior) = isr.record(skipped_step, working);
+        RecordReply {
+            recorder,
+            step,
+            first_current,
+            aggregate_prior,
+        }
+    }
+
+    #[kani::proof]
+    fn skipped_steps_cannot_leak_stale_prior_into_phase_two_decision() {
+        let start_step = bounded_step(6);
+        let skipped_step = start_step + 2;
+        let working = proposal(1);
+        let config = ProposerConfig::new(kani::any(), None);
+        let replies = [
+            skipped_step_reply(start_step, skipped_step, proposal(2), working.clone(), 1),
+            skipped_step_reply(start_step, skipped_step, proposal(3), working.clone(), 2),
+            skipped_step_reply(start_step, skipped_step, proposal(4), working.clone(), 3),
+        ];
+
+        assert!(replies.iter().all(|reply| {
+            reply.step == skipped_step
+                && reply.first_current.as_ref() == Some(&working)
+                && reply.aggregate_prior.is_none()
+        }));
+
+        assert_eq!(
+            phase_two_decision(0, skipped_step, &working, &config, &replies),
+            Err(ProposeError::MissingProposal { step: skipped_step })
+        );
     }
 
     #[kani::proof]

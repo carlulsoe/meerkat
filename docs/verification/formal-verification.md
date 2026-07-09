@@ -16,6 +16,7 @@ The harnesses are compiled only with `cfg(kani)` and do not affect normal builds
 - `quepaxa-core`: catch-up to a higher recorder step only adopts proposals observed as `first_current`.
 - `quepaxa-core`: fast-path decisions require a unanimous first proposal at the configured highest priority.
 - `quepaxa-core`: phase-2 decisions require the working proposal to equal the best prior aggregate for the quorum.
+- `quepaxa-core`: skipped recorder steps cannot leak stale prior aggregates into a later phase-2 decision.
 - `quepaxa-core`: a three-recorder quorum tolerates one unavailable recorder and blocks when fewer than two recorders are live.
 - `quepaxa-sim`: intersecting phase-2 quorums agree when the shared recorder carries the maximum prior aggregate.
 - `quepaxa-sim`: majority delivery is enough to satisfy a three-recorder quorum.
@@ -32,7 +33,6 @@ Use three layers rather than trying to verify the whole node at once.
 
 The next high-value checks are:
 
-- `quepaxa-core`: skipped steps cannot leak stale prior aggregates into a later decision.
 - `quepaxa-sim`: two proposers that both decide in one slot decide the same value across a bounded delivery schedule.
 - `meerkat-log`: learned decisions apply in slot order and do not skip pending gaps.
 - `meerkat-kv`: request IDs make duplicate client writes idempotent.
