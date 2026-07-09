@@ -7,11 +7,11 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use meerkat_kv::{Command, LeaseGuard, RequestId, TxnCommand};
 use meerkat_node::{
-    backup_node_data, fetch_cluster_status, fetch_health, fetch_metrics, fetch_readiness,
-    force_remote_snapshot, load_cluster_manifest, parse_peer, read_cluster_manifest, read_stale,
-    reload_cluster, restore_node_data, serve, submit_to_any, write_cluster_manifest, ClusterMember,
-    NodeConfig, NodeTlsConfig, Placement, DEFAULT_MAX_CLIENT_REQUEST_BYTES,
-    DEFAULT_MAX_PEER_REQUEST_BYTES,
+    backup_node_data, fetch_cluster_status_with_tls, fetch_health_with_tls, fetch_metrics_with_tls,
+    fetch_readiness_with_tls, force_remote_snapshot_with_tls, load_cluster_manifest, parse_peer,
+    read_cluster_manifest, read_stale_with_tls, reload_cluster_with_tls, restore_node_data, serve,
+    submit_to_any_with_tls, write_cluster_manifest, ClusterMember, NodeConfig, NodeTlsConfig,
+    OutboundTlsConfig, Placement, DEFAULT_MAX_CLIENT_REQUEST_BYTES, DEFAULT_MAX_PEER_REQUEST_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -24,6 +24,12 @@ struct Cli {
     request_id: Option<String>,
     #[arg(long, default_value_t = 25, global = true)]
     hedge_delay_ms: u64,
+    #[arg(long, env = "MEERKAT_TLS_CA_CERT", global = true)]
+    tls_ca_cert: Option<PathBuf>,
+    #[arg(long, env = "MEERKAT_TLS_CLIENT_CERT", global = true)]
+    tls_client_cert: Option<PathBuf>,
+    #[arg(long, env = "MEERKAT_TLS_CLIENT_KEY", global = true)]
+    tls_client_key: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -63,6 +69,8 @@ enum Commands {
         tls_cert: Option<PathBuf>,
         #[arg(long)]
         tls_key: Option<PathBuf>,
+        #[arg(long, env = "MEERKAT_TLS_CLIENT_CA_CERT")]
+        tls_client_ca_cert: Option<PathBuf>,
         #[arg(long)]
         cluster_config: Option<PathBuf>,
         #[arg(long = "peer")]
@@ -224,6 +232,11 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let outbound_tls = outbound_tls_from_args(
+        cli.tls_ca_cert.clone(),
+        cli.tls_client_cert.clone(),
+        cli.tls_client_key.clone(),
+    )?;
     let request_id = RequestId(cli.request_id.unwrap_or_else(generate_request_id));
     let hedge_delay = Duration::from_millis(cli.hedge_delay_ms);
 
@@ -241,6 +254,7 @@ async fn main() -> Result<()> {
             data_dir,
             tls_cert,
             tls_key,
+            tls_client_ca_cert,
             cluster_config,
             peers,
         } => {
@@ -278,21 +292,23 @@ async fn main() -> Result<()> {
                     max_peer_request_bytes,
                     data_dir,
                     cluster_config_path,
+                    outbound_tls: outbound_tls.clone(),
                     peers,
                 },
                 bind,
-                tls_config_from_args(tls_cert, tls_key)?,
+                tls_config_from_args(tls_cert, tls_key, tls_client_ca_cert)?,
             )
             .await
         }
         Commands::Put { nodes, key, value } => {
             print_response(
-                submit_to_any(
+                submit_to_any_with_tls(
                     &nodes,
                     required_token(cli.token.as_deref())?,
                     request_id,
                     Command::Put { key, value },
                     hedge_delay,
+                    &outbound_tls,
                 )
                 .await,
             );
@@ -312,12 +328,13 @@ async fn main() -> Result<()> {
                 })
                 .collect::<Result<Vec<_>>>()?;
             print_response(
-                submit_to_any(
+                submit_to_any_with_tls(
                     &nodes,
                     required_token(cli.token.as_deref())?,
                     request_id,
                     Command::Batch { commands },
                     hedge_delay,
+                    &outbound_tls,
                 )
                 .await,
             );
@@ -329,12 +346,13 @@ async fn main() -> Result<()> {
                 .map(|op| parse_txn_op(op))
                 .collect::<Result<Vec<_>>>()?;
             print_response(
-                submit_to_any(
+                submit_to_any_with_tls(
                     &nodes,
                     required_token(cli.token.as_deref())?,
                     request_id,
                     Command::Transaction { commands },
                     hedge_delay,
+                    &outbound_tls,
                 )
                 .await,
             );
@@ -342,12 +360,13 @@ async fn main() -> Result<()> {
         }
         Commands::Get { nodes, key } => {
             print_response(
-                submit_to_any(
+                submit_to_any_with_tls(
                     &nodes,
                     required_token(cli.token.as_deref())?,
                     request_id,
                     Command::Get { key },
                     hedge_delay,
+                    &outbound_tls,
                 )
                 .await,
             );
@@ -360,7 +379,7 @@ async fn main() -> Result<()> {
             value,
         } => {
             print_response(
-                submit_to_any(
+                submit_to_any_with_tls(
                     &nodes,
                     required_token(cli.token.as_deref())?,
                     request_id,
@@ -370,6 +389,7 @@ async fn main() -> Result<()> {
                         value,
                     },
                     hedge_delay,
+                    &outbound_tls,
                 )
                 .await,
             );
@@ -382,7 +402,7 @@ async fn main() -> Result<()> {
             epoch,
         } => {
             print_response(
-                submit_to_any(
+                submit_to_any_with_tls(
                     &nodes,
                     required_token(cli.token.as_deref())?,
                     request_id,
@@ -392,6 +412,7 @@ async fn main() -> Result<()> {
                         epoch,
                     },
                     hedge_delay,
+                    &outbound_tls,
                 )
                 .await,
             );
@@ -399,12 +420,13 @@ async fn main() -> Result<()> {
         }
         Commands::LeaseGet { nodes, name } => {
             print_response(
-                submit_to_any(
+                submit_to_any_with_tls(
                     &nodes,
                     required_token(cli.token.as_deref())?,
                     request_id,
                     Command::GetLease { name },
                     hedge_delay,
+                    &outbound_tls,
                 )
                 .await,
             );
@@ -417,7 +439,7 @@ async fn main() -> Result<()> {
             epoch,
         } => {
             print_response(
-                submit_to_any(
+                submit_to_any_with_tls(
                     &nodes,
                     required_token(cli.token.as_deref())?,
                     request_id,
@@ -427,6 +449,7 @@ async fn main() -> Result<()> {
                         epoch,
                     },
                     hedge_delay,
+                    &outbound_tls,
                 )
                 .await,
             );
@@ -441,7 +464,7 @@ async fn main() -> Result<()> {
             value,
         } => {
             print_response(
-                submit_to_any(
+                submit_to_any_with_tls(
                     &nodes,
                     required_token(cli.token.as_deref())?,
                     request_id,
@@ -455,6 +478,7 @@ async fn main() -> Result<()> {
                         },
                     },
                     hedge_delay,
+                    &outbound_tls,
                 )
                 .await,
             );
@@ -463,20 +487,29 @@ async fn main() -> Result<()> {
         Commands::StaleGet { node, key } => {
             println!(
                 "{:?}",
-                read_stale(&node, required_token(cli.token.as_deref())?, &key).await?
+                read_stale_with_tls(
+                    &node,
+                    required_token(cli.token.as_deref())?,
+                    &key,
+                    &outbound_tls,
+                )
+                .await?
             );
             Ok(())
         }
         Commands::Health { node } => {
-            println!("{:#?}", fetch_health(&node).await?);
+            println!("{:#?}", fetch_health_with_tls(&node, &outbound_tls).await?);
             Ok(())
         }
         Commands::Ready { node } => {
-            println!("{:#?}", fetch_readiness(&node).await?);
+            println!(
+                "{:#?}",
+                fetch_readiness_with_tls(&node, &outbound_tls).await?
+            );
             Ok(())
         }
         Commands::Metrics { node } => {
-            print!("{}", fetch_metrics(&node).await?);
+            print!("{}", fetch_metrics_with_tls(&node, &outbound_tls).await?);
             Ok(())
         }
         Commands::BackupData {
@@ -550,13 +583,15 @@ async fn main() -> Result<()> {
             let manifest = read_cluster_manifest(&cluster_config)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&fetch_cluster_status(&manifest).await?)?
+                serde_json::to_string_pretty(
+                    &fetch_cluster_status_with_tls(&manifest, &outbound_tls).await?
+                )?
             );
             Ok(())
         }
         Commands::ClusterDoctor { cluster_config } => {
             let manifest = read_cluster_manifest(&cluster_config)?;
-            let status = fetch_cluster_status(&manifest).await?;
+            let status = fetch_cluster_status_with_tls(&manifest, &outbound_tls).await?;
             println!("{}", serde_json::to_string_pretty(&status)?);
             if !status.operational {
                 bail!(
@@ -572,14 +607,20 @@ async fn main() -> Result<()> {
             node,
             cluster_token,
         } => {
-            println!("{:#?}", reload_cluster(&node, &cluster_token).await?);
+            println!(
+                "{:#?}",
+                reload_cluster_with_tls(&node, &cluster_token, &outbound_tls).await?
+            );
             Ok(())
         }
         Commands::AdminSnapshot {
             node,
             cluster_token,
         } => {
-            println!("{:#?}", force_remote_snapshot(&node, &cluster_token).await?);
+            println!(
+                "{:#?}",
+                force_remote_snapshot_with_tls(&node, &cluster_token, &outbound_tls).await?
+            );
             Ok(())
         }
     }
@@ -619,15 +660,34 @@ fn parse_peer_signing_keys(raws: &[String]) -> Result<HashMap<u64, Vec<String>>>
 fn tls_config_from_args(
     cert_path: Option<PathBuf>,
     key_path: Option<PathBuf>,
+    client_ca_cert_path: Option<PathBuf>,
 ) -> Result<Option<NodeTlsConfig>> {
-    match (cert_path, key_path) {
-        (Some(cert_path), Some(key_path)) => Ok(Some(NodeTlsConfig {
+    match (cert_path, key_path, client_ca_cert_path) {
+        (Some(cert_path), Some(key_path), client_ca_cert_path) => Ok(Some(NodeTlsConfig {
             cert_path,
             key_path,
+            client_ca_cert_path,
         })),
-        (None, None) => Ok(None),
-        (Some(_), None) => bail!("--tls-cert requires --tls-key"),
-        (None, Some(_)) => bail!("--tls-key requires --tls-cert"),
+        (None, None, None) => Ok(None),
+        (None, None, Some(_)) => bail!("--tls-client-ca-cert requires --tls-cert and --tls-key"),
+        (Some(_), None, _) => bail!("--tls-cert requires --tls-key"),
+        (None, Some(_), _) => bail!("--tls-key requires --tls-cert"),
+    }
+}
+
+fn outbound_tls_from_args(
+    ca_cert_path: Option<PathBuf>,
+    client_cert_path: Option<PathBuf>,
+    client_key_path: Option<PathBuf>,
+) -> Result<OutboundTlsConfig> {
+    match (&client_cert_path, &client_key_path) {
+        (Some(_), Some(_)) | (None, None) => Ok(OutboundTlsConfig {
+            ca_cert_path,
+            client_cert_path,
+            client_key_path,
+        }),
+        (Some(_), None) => bail!("--tls-client-cert requires --tls-client-key"),
+        (None, Some(_)) => bail!("--tls-client-key requires --tls-client-cert"),
     }
 }
 
@@ -761,26 +821,68 @@ mod tests {
 
     #[test]
     fn parses_tls_config_pair() {
-        let config = tls_config_from_args(Some("cert.pem".into()), Some("key.pem".into()))
-            .unwrap()
-            .unwrap();
+        let config = tls_config_from_args(
+            Some("cert.pem".into()),
+            Some("key.pem".into()),
+            Some("ca.pem".into()),
+        )
+        .unwrap()
+        .unwrap();
 
         assert_eq!(
             config,
             NodeTlsConfig {
                 cert_path: "cert.pem".into(),
                 key_path: "key.pem".into(),
+                client_ca_cert_path: Some("ca.pem".into()),
             }
         );
     }
 
     #[test]
     fn rejects_partial_tls_config() {
-        let error = tls_config_from_args(Some("cert.pem".into()), None).unwrap_err();
+        let error = tls_config_from_args(Some("cert.pem".into()), None, None).unwrap_err();
         assert!(error.to_string().contains("--tls-cert requires --tls-key"));
 
-        let error = tls_config_from_args(None, Some("key.pem".into())).unwrap_err();
+        let error = tls_config_from_args(None, Some("key.pem".into()), None).unwrap_err();
         assert!(error.to_string().contains("--tls-key requires --tls-cert"));
+
+        let error = tls_config_from_args(None, None, Some("ca.pem".into())).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("--tls-client-ca-cert requires --tls-cert and --tls-key"));
+    }
+
+    #[test]
+    fn parses_outbound_tls_config() {
+        let config = outbound_tls_from_args(
+            Some("ca.pem".into()),
+            Some("client.pem".into()),
+            Some("client-key.pem".into()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            config,
+            OutboundTlsConfig {
+                ca_cert_path: Some("ca.pem".into()),
+                client_cert_path: Some("client.pem".into()),
+                client_key_path: Some("client-key.pem".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_partial_outbound_tls_config() {
+        let error = outbound_tls_from_args(None, Some("client.pem".into()), None).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("--tls-client-cert requires --tls-client-key"));
+
+        let error = outbound_tls_from_args(None, None, Some("client-key.pem".into())).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("--tls-client-key requires --tls-client-cert"));
     }
 
     #[test]

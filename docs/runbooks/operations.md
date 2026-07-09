@@ -1,11 +1,11 @@
 # Meerkat Operations Runbook
 
-This runbook describes the operational path supported by the current implementation. It assumes a static cluster manifest, per-node data directories, separate client and cluster tokens, per-node HMAC signing keys, and node-local TLS certificate/key files when HTTPS listeners are enabled.
+This runbook describes the operational path supported by the current implementation. It assumes a static cluster manifest, per-node data directories, separate client and cluster tokens, per-node HMAC signing keys, and node-local TLS certificate/key files when HTTPS or mTLS listeners are enabled.
 
 ## Startup
 
 1. Create or update the shared cluster manifest with `cluster-join`, `cluster-remove`, and `cluster-set-leader`.
-2. Start each node with `--cluster-config`, `--data-dir`, `--cluster-token`, `--client-token`, `--node-signing-key`, and one `--peer-signing-key id=key` entry for each remote node. Add `--tls-cert <cert.pem> --tls-key <key.pem>` when serving HTTPS.
+2. Start each node with `--cluster-config`, `--data-dir`, `--cluster-token`, `--client-token`, `--node-signing-key`, and one `--peer-signing-key id=key` entry for each remote node. Add `--tls-cert <cert.pem> --tls-key <key.pem>` when serving HTTPS, and `--tls-client-ca-cert <ca.pem>` when clients and peers must present certificates.
 3. Confirm each process serves `/health`, `/ready`, and `/metrics`.
 4. Run `meerkat-node cluster-doctor --cluster-config <path>` and require `"operational": true` before admitting client traffic.
 
@@ -27,9 +27,11 @@ This runbook describes the operational path supported by the current implementat
 ## TLS
 
 - Use HTTPS peer URLs in the manifest for non-loopback deployments.
-- Keep certificate and private-key paths out of the manifest; supply them per node with `--tls-cert` and `--tls-key`.
+- Keep certificate and private-key paths out of the manifest; supply listener material per node with `--tls-cert` and `--tls-key`.
+- Require transport client identity with `--tls-client-ca-cert <ca.pem>` on `serve`. The listener rejects TLS clients that do not present a certificate signed by that CA.
+- Configure outbound node, CLI, and admin calls with global `--tls-ca-cert <ca.pem>` to trust a private CA, and `--tls-client-cert <client.pem> --tls-client-key <client-key.pem>` to present a client certificate.
 - Rotate certificates by restarting the node with the new certificate/key pair, then running `cluster-doctor`.
-- Current TLS support encrypts the listener but does not enforce peer client certificates. Keep HMAC peer signatures enabled; mTLS remains a separate production-hardening item.
+- Keep HMAC peer signatures enabled. mTLS proves transport possession of a certificate, while HMAC peer signatures bind peer-only RPCs to configured Meerkat node IDs and keyrings.
 
 ## Manifest Reloads
 

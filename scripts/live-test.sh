@@ -50,25 +50,61 @@ print(hmac.new(key.encode(), message, hashlib.sha256).hexdigest())
 PY
 }
 
-TLS_CERT="$LOG_DIR/tls-cert.pem"
-TLS_KEY="$LOG_DIR/tls-key.pem"
+TLS_CA_CERT="$LOG_DIR/tls-ca.pem"
+TLS_CA_KEY="$LOG_DIR/tls-ca-key.pem"
+TLS_SERVER_CERT="$LOG_DIR/tls-server.pem"
+TLS_SERVER_KEY="$LOG_DIR/tls-server-key.pem"
+TLS_SERVER_CSR="$LOG_DIR/tls-server.csr"
+TLS_CLIENT_CERT="$LOG_DIR/tls-client.pem"
+TLS_CLIENT_KEY="$LOG_DIR/tls-client-key.pem"
+TLS_CLIENT_CSR="$LOG_DIR/tls-client.csr"
 openssl req -x509 -newkey rsa:2048 -nodes \
-  -keyout "$TLS_KEY" \
-  -out "$TLS_CERT" \
-  -subj "/CN=localhost" \
-  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+  -keyout "$TLS_CA_KEY" \
+  -out "$TLS_CA_CERT" \
+  -subj "/CN=meerkat-live-ca" \
   -days 1 >/dev/null 2>&1
-RUST_LOG=warn "$BIN" serve --id 9 --bind 127.0.0.1:7443 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --peer 9=https://127.0.0.1:7443 --tls-cert "$TLS_CERT" --tls-key "$TLS_KEY" >"$LOG_DIR/node-tls.log" 2>&1 &
+openssl req -newkey rsa:2048 -nodes \
+  -keyout "$TLS_SERVER_KEY" \
+  -out "$TLS_SERVER_CSR" \
+  -subj "/CN=localhost" >/dev/null 2>&1
+openssl x509 -req \
+  -in "$TLS_SERVER_CSR" \
+  -CA "$TLS_CA_CERT" \
+  -CAkey "$TLS_CA_KEY" \
+  -CAcreateserial \
+  -out "$TLS_SERVER_CERT" \
+  -days 1 \
+  -sha256 \
+  -extfile <(printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\n') >/dev/null 2>&1
+openssl req -newkey rsa:2048 -nodes \
+  -keyout "$TLS_CLIENT_KEY" \
+  -out "$TLS_CLIENT_CSR" \
+  -subj "/CN=meerkat-live-client" >/dev/null 2>&1
+openssl x509 -req \
+  -in "$TLS_CLIENT_CSR" \
+  -CA "$TLS_CA_CERT" \
+  -CAkey "$TLS_CA_KEY" \
+  -CAcreateserial \
+  -out "$TLS_CLIENT_CERT" \
+  -days 1 \
+  -sha256 >/dev/null 2>&1
+RUST_LOG=warn "$BIN" serve --id 9 --bind 127.0.0.1:7443 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --peer 9=https://localhost:7443 --tls-cert "$TLS_SERVER_CERT" --tls-key "$TLS_SERVER_KEY" --tls-client-ca-cert "$TLS_CA_CERT" >"$LOG_DIR/node-tls.log" 2>&1 &
 PID_TLS="$!"
 PIDS="$PIDS $PID_TLS"
 for _ in $(seq 1 100); do
-  if curl -kfs "https://127.0.0.1:7443/health" >/dev/null 2>&1; then
+  if curl --cacert "$TLS_CA_CERT" --cert "$TLS_CLIENT_CERT" --key "$TLS_CLIENT_KEY" -fs "https://localhost:7443/health" >/dev/null 2>&1; then
     break
   fi
   sleep 0.05
 done
-curl -kfsS "https://127.0.0.1:7443/health" | tee "$LOG_DIR/tls-health.out" >/dev/null
+if curl --cacert "$TLS_CA_CERT" -fsS "https://localhost:7443/health" >"$LOG_DIR/tls-no-client-cert.out" 2>&1; then
+  echo "mTLS listener accepted a request without a client certificate" >&2
+  exit 1
+fi
+curl --cacert "$TLS_CA_CERT" --cert "$TLS_CLIENT_CERT" --key "$TLS_CLIENT_KEY" -fsS "https://localhost:7443/health" | tee "$LOG_DIR/tls-health.out" >/dev/null
 grep -q '"id":9' "$LOG_DIR/tls-health.out"
+"$BIN" --tls-ca-cert "$TLS_CA_CERT" --tls-client-cert "$TLS_CLIENT_CERT" --tls-client-key "$TLS_CLIENT_KEY" health --node https://localhost:7443 | tee "$LOG_DIR/tls-cli-health.out" >/dev/null
+grep -q 'id: 9' "$LOG_DIR/tls-cli-health.out"
 kill "$PID_TLS"
 wait "$PID_TLS" 2>/dev/null || true
 

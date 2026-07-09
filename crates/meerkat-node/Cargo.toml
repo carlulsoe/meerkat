@@ -15,7 +15,9 @@ meerkat-kv = { path = "../meerkat-kv" }
 percent-encoding = "2"
 quepaxa-core = { path = "../quepaxa-core" }
 rand = "0.8"
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

@@ -38,6 +38,7 @@ Status:
   - [x] P7c: Peer signing key rotation keyrings.
   - [x] P7d: Configurable HTTP request body limits.
   - [x] P7e: Optional HTTPS listener TLS.
+  - [x] P7f: Configurable peer/client mTLS.
 - [x] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
   - [x] P8a: Readiness and Prometheus-style metrics endpoints.
   - [x] P8b: Offline durable node backup and restore tooling.
@@ -558,6 +559,32 @@ Scope:
 - Added CLI validation and tests requiring certificate and key paths to be supplied together.
 - Extended the live test with a self-signed HTTPS node smoke check against `/health`.
 - Documented TLS listener usage, runbook handling, and the remaining mTLS gap.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P7f: Peer mTLS Transport Identity
+
+Scope:
+
+- Added optional listener-side client certificate verification with `--tls-client-ca-cert`.
+- Added outbound TLS configuration for nodes and CLI/admin commands with global `--tls-ca-cert`, `--tls-client-cert`, and `--tls-client-key`.
+- Routed peer replication, catch-up, cluster status, admin, health, readiness, metrics, stale read, and client command helpers through the TLS-aware HTTP client path.
+- Extended the live test to prove an mTLS listener rejects requests without a client certificate and accepts both curl and `meerkat-node` CLI calls with the configured CA/client certificate.
+- Updated README and operations runbook guidance for mTLS plus HMAC node identity binding.
 
 Proof:
 

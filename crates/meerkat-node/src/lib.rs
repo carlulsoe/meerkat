@@ -25,6 +25,9 @@ use quepaxa_core::{
 };
 use rand::{rngs::OsRng, RngCore};
 use reqwest::Client;
+use rustls::server::WebPkiClientVerifier;
+use rustls::{RootCertStore, ServerConfig};
+use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -88,6 +91,7 @@ pub struct NodeConfig {
     pub max_peer_request_bytes: usize,
     pub data_dir: Option<PathBuf>,
     pub cluster_config_path: Option<PathBuf>,
+    pub outbound_tls: OutboundTlsConfig,
     pub peers: Vec<Peer>,
 }
 
@@ -95,6 +99,14 @@ pub struct NodeConfig {
 pub struct NodeTlsConfig {
     pub cert_path: PathBuf,
     pub key_path: PathBuf,
+    pub client_ca_cert_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct OutboundTlsConfig {
+    pub ca_cert_path: Option<PathBuf>,
+    pub client_cert_path: Option<PathBuf>,
+    pub client_key_path: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -280,15 +292,14 @@ impl AppState {
     pub fn new(config: NodeConfig) -> Result<Self> {
         validate_node_config(&config)?;
         let node_state = load_node_state(config.id, config.data_dir.as_deref())?;
+        let outbound_tls = config.outbound_tls.clone();
 
         Ok(Self {
             inner: Arc::new(Mutex::new(node_state)),
             config: Arc::new(StdMutex::new(config)),
             client_command_lock: Arc::new(Mutex::new(())),
             hedge_observations: Arc::new(StdMutex::new(HedgeObservations::default())),
-            client: Client::builder()
-                .timeout(Duration::from_secs(3))
-                .build()
+            client: build_http_client(Duration::from_secs(3), &outbound_tls)
                 .context("build HTTP client")?,
         })
     }
@@ -2057,12 +2068,7 @@ pub async fn serve(
     let router = state.router();
 
     if let Some(tls_config) = tls_config {
-        let server_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(
-            &tls_config.cert_path,
-            &tls_config.key_path,
-        )
-        .await
-        .with_context(|| {
+        let server_config = build_server_tls_config(&tls_config).with_context(|| {
             format!(
                 "load TLS certificate {} and key {}",
                 tls_config.cert_path.display(),
@@ -2094,13 +2100,151 @@ fn spawn_axum_server_shutdown(handle: axum_server::Handle<SocketAddr>) {
     });
 }
 
+fn build_server_tls_config(
+    tls_config: &NodeTlsConfig,
+) -> Result<axum_server::tls_rustls::RustlsConfig> {
+    install_rustls_crypto_provider();
+    let certs = read_pem_certificates(&tls_config.cert_path)?;
+    let key = read_pem_private_key(&tls_config.key_path)?;
+    let builder = ServerConfig::builder();
+    let mut server_config = if let Some(client_ca_path) = &tls_config.client_ca_cert_path {
+        let verifier_roots = Arc::new(read_root_cert_store(client_ca_path)?);
+        let verifier = WebPkiClientVerifier::builder(verifier_roots)
+            .build()
+            .map_err(|error| anyhow!("build client certificate verifier: {error}"))?;
+        builder
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .map_err(|error| anyhow!("build mTLS server config: {error}"))?
+    } else {
+        builder
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|error| anyhow!("build TLS server config: {error}"))?
+    };
+    server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(axum_server::tls_rustls::RustlsConfig::from_config(
+        Arc::new(server_config),
+    ))
+}
+
+fn build_http_client(timeout: Duration, tls_config: &OutboundTlsConfig) -> Result<Client> {
+    let mut builder = Client::builder().timeout(timeout);
+    if tls_config.ca_cert_path.is_some() || tls_config.client_cert_path.is_some() {
+        install_rustls_crypto_provider();
+        builder = builder.use_rustls_tls();
+    }
+    if let Some(ca_cert_path) = &tls_config.ca_cert_path {
+        let raw = fs::read(ca_cert_path)
+            .with_context(|| format!("read TLS CA certificate {}", ca_cert_path.display()))?;
+        let certs = reqwest::Certificate::from_pem_bundle(&raw)
+            .context("parse TLS CA certificate bundle")?;
+        if certs.is_empty() {
+            bail!(
+                "TLS CA certificate bundle {} is empty",
+                ca_cert_path.display()
+            );
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    match (&tls_config.client_cert_path, &tls_config.client_key_path) {
+        (Some(cert_path), Some(key_path)) => {
+            let mut identity_pem = fs::read(cert_path)
+                .with_context(|| format!("read TLS client certificate {}", cert_path.display()))?;
+            let key = fs::read(key_path)
+                .with_context(|| format!("read TLS client key {}", key_path.display()))?;
+            identity_pem.extend_from_slice(b"\n");
+            identity_pem.extend_from_slice(&key);
+            let identity = reqwest::Identity::from_pem(&identity_pem).with_context(|| {
+                format!(
+                    "parse TLS client certificate {} and key {}",
+                    cert_path.display(),
+                    key_path.display()
+                )
+            })?;
+            builder = builder.identity(identity);
+        }
+        (None, None) => {}
+        (Some(_), None) => bail!("TLS client certificate requires a TLS client key"),
+        (None, Some(_)) => bail!("TLS client key requires a TLS client certificate"),
+    }
+    builder.build().context("build HTTP client")
+}
+
+fn install_rustls_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+fn read_root_cert_store(path: &FsPath) -> Result<RootCertStore> {
+    let certs = read_pem_certificates(path)?;
+    let mut roots = RootCertStore::empty();
+    let (valid, invalid) = roots.add_parsable_certificates(certs);
+    if invalid > 0 {
+        bail!(
+            "TLS CA bundle {} contains {invalid} invalid certificate(s)",
+            path.display()
+        );
+    }
+    if valid == 0 {
+        bail!("TLS CA bundle {} contains no certificates", path.display());
+    }
+    Ok(roots)
+}
+
+fn read_pem_certificates(path: &FsPath) -> Result<Vec<CertificateDer<'static>>> {
+    let raw = fs::read(path).with_context(|| format!("read certificate {}", path.display()))?;
+    let certs = CertificateDer::pem_slice_iter(&raw)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("parse certificate {}", path.display()))?;
+    if certs.is_empty() {
+        bail!(
+            "certificate file {} contains no certificates",
+            path.display()
+        );
+    }
+    Ok(certs)
+}
+
+fn read_pem_private_key(path: &FsPath) -> Result<PrivateKeyDer<'static>> {
+    let raw = fs::read(path).with_context(|| format!("read private key {}", path.display()))?;
+    let mut keys = PrivateKeyDer::pem_slice_iter(&raw);
+    let key = keys
+        .next()
+        .transpose()
+        .with_context(|| format!("parse private key {}", path.display()))?
+        .ok_or_else(|| anyhow!("private key file {} contains no key", path.display()))?;
+    if keys.next().is_some() {
+        bail!("private key file {} contains multiple keys", path.display());
+    }
+    Ok(key)
+}
+
 pub async fn submit(
     node: &str,
     token: &str,
     request_id: RequestId,
     command: Command,
 ) -> Result<ClientResponse> {
-    let client = Client::new();
+    submit_with_tls(
+        node,
+        token,
+        request_id,
+        command,
+        &OutboundTlsConfig::default(),
+    )
+    .await
+}
+
+pub async fn submit_with_tls(
+    node: &str,
+    token: &str,
+    request_id: RequestId,
+    command: Command,
+    tls_config: &OutboundTlsConfig,
+) -> Result<ClientResponse> {
+    let client = build_http_client(Duration::from_secs(3), tls_config)?;
     let response = client
         .post(format!("{}/command", node.trim_end_matches('/')))
         .header("x-meerkat-client-token", token)
@@ -2243,6 +2387,25 @@ pub async fn submit_to_any(
     command: Command,
     hedge_delay: Duration,
 ) -> Result<ClientResponse> {
+    submit_to_any_with_tls(
+        nodes,
+        token,
+        request_id,
+        command,
+        hedge_delay,
+        &OutboundTlsConfig::default(),
+    )
+    .await
+}
+
+pub async fn submit_to_any_with_tls(
+    nodes: &[String],
+    token: &str,
+    request_id: RequestId,
+    command: Command,
+    hedge_delay: Duration,
+    tls_config: &OutboundTlsConfig,
+) -> Result<ClientResponse> {
     if nodes.is_empty() {
         bail!("at least one node URL is required");
     }
@@ -2254,11 +2417,12 @@ pub async fn submit_to_any(
         let request_id = request_id.clone();
         let command = command.clone();
         let delay = scheduled_hedge_delay(hedge_delay, index);
+        let tls_config = tls_config.clone();
         pending.push(async move {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            submit(&node, &token, request_id, command).await
+            submit_with_tls(&node, &token, request_id, command, &tls_config).await
         });
     }
 
@@ -2274,7 +2438,16 @@ pub async fn submit_to_any(
 }
 
 pub async fn read_stale(node: &str, token: &str, key: &str) -> Result<Option<String>> {
-    let client = Client::new();
+    read_stale_with_tls(node, token, key, &OutboundTlsConfig::default()).await
+}
+
+pub async fn read_stale_with_tls(
+    node: &str,
+    token: &str,
+    key: &str,
+    tls_config: &OutboundTlsConfig,
+) -> Result<Option<String>> {
+    let client = build_http_client(Duration::from_secs(3), tls_config)?;
     let key = utf8_percent_encode(key, NON_ALPHANUMERIC);
     let response = client
         .get(format!("{}/stale/{}", node.trim_end_matches('/'), key))
@@ -2291,7 +2464,11 @@ pub async fn read_stale(node: &str, token: &str, key: &str) -> Result<Option<Str
 }
 
 pub async fn fetch_health(node: &str) -> Result<Health> {
-    let client = Client::new();
+    fetch_health_with_tls(node, &OutboundTlsConfig::default()).await
+}
+
+pub async fn fetch_health_with_tls(node: &str, tls_config: &OutboundTlsConfig) -> Result<Health> {
+    let client = build_http_client(Duration::from_secs(3), tls_config)?;
     client
         .get(format!("{}/health", node.trim_end_matches('/')))
         .send()
@@ -2305,7 +2482,14 @@ pub async fn fetch_health(node: &str) -> Result<Health> {
 }
 
 pub async fn fetch_readiness(node: &str) -> Result<Readiness> {
-    let client = Client::new();
+    fetch_readiness_with_tls(node, &OutboundTlsConfig::default()).await
+}
+
+pub async fn fetch_readiness_with_tls(
+    node: &str,
+    tls_config: &OutboundTlsConfig,
+) -> Result<Readiness> {
+    let client = build_http_client(Duration::from_secs(3), tls_config)?;
     client
         .get(format!("{}/ready", node.trim_end_matches('/')))
         .send()
@@ -2319,7 +2503,11 @@ pub async fn fetch_readiness(node: &str) -> Result<Readiness> {
 }
 
 pub async fn fetch_metrics(node: &str) -> Result<String> {
-    let client = Client::new();
+    fetch_metrics_with_tls(node, &OutboundTlsConfig::default()).await
+}
+
+pub async fn fetch_metrics_with_tls(node: &str, tls_config: &OutboundTlsConfig) -> Result<String> {
+    let client = build_http_client(Duration::from_secs(3), tls_config)?;
     client
         .get(format!("{}/metrics", node.trim_end_matches('/')))
         .send()
@@ -2333,7 +2521,15 @@ pub async fn fetch_metrics(node: &str) -> Result<String> {
 }
 
 pub async fn reload_cluster(node: &str, token: &str) -> Result<ReloadClusterResponse> {
-    let client = Client::new();
+    reload_cluster_with_tls(node, token, &OutboundTlsConfig::default()).await
+}
+
+pub async fn reload_cluster_with_tls(
+    node: &str,
+    token: &str,
+    tls_config: &OutboundTlsConfig,
+) -> Result<ReloadClusterResponse> {
+    let client = build_http_client(Duration::from_secs(3), tls_config)?;
     client
         .post(format!(
             "{}/admin/reload-cluster",
@@ -2351,7 +2547,15 @@ pub async fn reload_cluster(node: &str, token: &str) -> Result<ReloadClusterResp
 }
 
 pub async fn force_remote_snapshot(node: &str, token: &str) -> Result<SnapshotResponse> {
-    let client = Client::new();
+    force_remote_snapshot_with_tls(node, token, &OutboundTlsConfig::default()).await
+}
+
+pub async fn force_remote_snapshot_with_tls(
+    node: &str,
+    token: &str,
+    tls_config: &OutboundTlsConfig,
+) -> Result<SnapshotResponse> {
+    let client = build_http_client(Duration::from_secs(3), tls_config)?;
     client
         .post(format!("{}/admin/snapshot", node.trim_end_matches('/')))
         .header("x-meerkat-cluster-token", token)
@@ -2366,10 +2570,15 @@ pub async fn force_remote_snapshot(node: &str, token: &str) -> Result<SnapshotRe
 }
 
 pub async fn fetch_cluster_status(manifest: &ClusterManifest) -> Result<ClusterStatusReport> {
+    fetch_cluster_status_with_tls(manifest, &OutboundTlsConfig::default()).await
+}
+
+pub async fn fetch_cluster_status_with_tls(
+    manifest: &ClusterManifest,
+    tls_config: &OutboundTlsConfig,
+) -> Result<ClusterStatusReport> {
     manifest.validate_static()?;
-    let client = Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
+    let client = build_http_client(Duration::from_secs(3), tls_config)
         .context("build cluster status HTTP client")?;
     let mut members = Vec::with_capacity(manifest.members.len());
     for member in &manifest.members {
@@ -2931,6 +3140,7 @@ mod tests {
             max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
             peers: vec![
                 Peer {
                     id: 1,
@@ -2990,6 +3200,7 @@ mod tests {
             max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
             peers: vec![
                 Peer {
                     id: 1,
@@ -3113,6 +3324,7 @@ mod tests {
             max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
             peers: vec![Peer {
                 id: 1,
                 url: "http://127.0.0.1:1".into(),
@@ -3137,6 +3349,7 @@ mod tests {
             max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
             peers: vec![Peer {
                 id: 1,
                 url: "http://127.0.0.1:1".into(),
@@ -3161,6 +3374,7 @@ mod tests {
             max_peer_request_bytes: 1024 + PEER_REQUEST_HEADROOM_BYTES - 1,
             data_dir: None,
             cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
             peers: vec![Peer {
                 id: 1,
                 url: "http://127.0.0.1:1".into(),
@@ -3185,6 +3399,7 @@ mod tests {
             max_peer_request_bytes: 64 + PEER_REQUEST_HEADROOM_BYTES,
             data_dir: None,
             cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
             peers: vec![Peer {
                 id: 1,
                 url: "http://127.0.0.1:1".into(),
@@ -3355,6 +3570,7 @@ mod tests {
             max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: Some(tempdir.path().to_path_buf()),
             cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
             peers: vec![Peer {
                 id: 1,
                 url: "http://127.0.0.1:1".into(),
@@ -3639,6 +3855,7 @@ mod tests {
             max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: Some(path.clone()),
+            outbound_tls: OutboundTlsConfig::default(),
             peers: vec![
                 Peer {
                     id: 1,
@@ -3724,6 +3941,7 @@ mod tests {
             max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: Some(path),
+            outbound_tls: OutboundTlsConfig::default(),
             peers: vec![Peer {
                 id: 1,
                 url: "http://127.0.0.1:7201".into(),
@@ -3779,6 +3997,7 @@ mod tests {
             max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: Some(path),
+            outbound_tls: OutboundTlsConfig::default(),
             peers: vec![
                 Peer {
                     id: 1,
@@ -4024,6 +4243,7 @@ mod tests {
             max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
             peers: vec![
                 Peer {
                     id: 1,
@@ -4071,6 +4291,7 @@ mod tests {
             max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
             peers: vec![
                 Peer {
                     id: 1,
@@ -4112,6 +4333,7 @@ mod tests {
             max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
             peers: vec![
                 Peer {
                     id: 1,
@@ -4164,6 +4386,7 @@ mod tests {
             max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
             data_dir: None,
             cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
             peers: vec![
                 Peer {
                     id: 1,
