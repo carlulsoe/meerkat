@@ -351,6 +351,7 @@ impl KvStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap as StdHashMap;
 
     #[test]
     fn put_get_and_cas_go_through_the_log() {
@@ -738,6 +739,284 @@ mod tests {
         );
         assert_eq!(state.stale_value("before"), None);
         assert_eq!(state.stale_value("guarded"), None);
+    }
+
+    #[test]
+    fn small_histories_match_a_sequential_serial_model() {
+        let histories = permutations(vec![
+            Command::AcquireLease {
+                name: "writer".into(),
+                holder: "node-a".into(),
+                epoch: 1,
+            },
+            Command::PutIfLease {
+                key: "guarded".into(),
+                value: "lease-write".into(),
+                lease: LeaseGuard {
+                    name: "writer".into(),
+                    holder: "node-a".into(),
+                    epoch: 1,
+                },
+            },
+            Command::Transaction {
+                commands: vec![
+                    TxnCommand::CompareAndSwap {
+                        key: "alpha".into(),
+                        expected: None,
+                        value: "txn-alpha".into(),
+                    },
+                    TxnCommand::PutIfLease {
+                        key: "txn-guarded".into(),
+                        value: "txn-write".into(),
+                        lease: LeaseGuard {
+                            name: "writer".into(),
+                            holder: "node-a".into(),
+                            epoch: 1,
+                        },
+                    },
+                ],
+            },
+            Command::CompareAndSwap {
+                key: "alpha".into(),
+                expected: Some("txn-alpha".into()),
+                value: "cas-alpha".into(),
+            },
+            Command::Get {
+                key: "alpha".into(),
+            },
+        ]);
+
+        for history in histories {
+            let mut state = KvState::default();
+            let mut model = SerialModel::default();
+
+            for command in history {
+                assert_eq!(
+                    state.apply(command.clone()),
+                    model.apply(command.clone()),
+                    "command {command:?}"
+                );
+            }
+
+            for key in ["alpha", "guarded", "txn-guarded"] {
+                assert_eq!(
+                    state.apply(Command::Get { key: key.into() }),
+                    model.apply(Command::Get { key: key.into() })
+                );
+            }
+            assert_eq!(
+                state.apply(Command::GetLease {
+                    name: "writer".into(),
+                }),
+                model.apply(Command::GetLease {
+                    name: "writer".into(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_request_ids_replay_the_original_serial_result() {
+        let mut state = KvState::default();
+        let mut model = SerialModel::default();
+        let request = Command::Request {
+            id: RequestId("client-a:serial-1".into()),
+            command: Box::new(Command::Transaction {
+                commands: vec![
+                    TxnCommand::CompareAndSwap {
+                        key: "alpha".into(),
+                        expected: None,
+                        value: "first".into(),
+                    },
+                    TxnCommand::Put {
+                        key: "side-effect".into(),
+                        value: "once".into(),
+                    },
+                ],
+            }),
+        };
+
+        for command in [
+            request.clone(),
+            Command::Put {
+                key: "alpha".into(),
+                value: "changed".into(),
+            },
+            request,
+        ] {
+            assert_eq!(state.apply(command.clone()), model.apply(command));
+        }
+
+        assert_eq!(state.stale_value("alpha"), Some("changed"));
+        assert_eq!(state.stale_value("side-effect"), Some("once"));
+        assert_eq!(
+            state.apply(Command::Get {
+                key: "alpha".into(),
+            }),
+            model.apply(Command::Get {
+                key: "alpha".into(),
+            })
+        );
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct SerialModel {
+        values: StdHashMap<String, String>,
+        leases: StdHashMap<String, Lease>,
+        request_results: StdHashMap<RequestId, CommandResult>,
+    }
+
+    impl SerialModel {
+        fn apply(&mut self, command: Command) -> CommandResult {
+            match command {
+                Command::Request { id, command } => {
+                    if let Some(result) = self.request_results.get(&id) {
+                        return result.clone();
+                    }
+                    let result = self.apply(*command);
+                    self.request_results.insert(id, result.clone());
+                    result
+                }
+                Command::Batch { commands } => CommandResult::Batch(
+                    commands
+                        .into_iter()
+                        .map(|command| self.apply(command))
+                        .collect(),
+                ),
+                Command::Transaction { commands } => self.apply_transaction(commands),
+                Command::Get { key } => CommandResult::Value(self.values.get(&key).cloned()),
+                Command::Put { key, value } => {
+                    self.values.insert(key, value);
+                    CommandResult::Written
+                }
+                Command::CompareAndSwap {
+                    key,
+                    expected,
+                    value,
+                } => {
+                    let previous = self.values.get(&key).cloned();
+                    let applied = previous == expected;
+                    if applied {
+                        self.values.insert(key, value);
+                    }
+                    CommandResult::CompareAndSwap { previous, applied }
+                }
+                Command::GetLease { name } => CommandResult::Lease(self.leases.get(&name).cloned()),
+                Command::AcquireLease {
+                    name,
+                    holder,
+                    epoch,
+                } => match self.leases.get(&name) {
+                    Some(existing) if existing.epoch > epoch => CommandResult::LeaseConflict {
+                        holder: existing.holder.clone(),
+                        epoch: existing.epoch,
+                    },
+                    Some(existing) if existing.epoch == epoch && existing.holder != holder => {
+                        CommandResult::LeaseConflict {
+                            holder: existing.holder.clone(),
+                            epoch: existing.epoch,
+                        }
+                    }
+                    _ => {
+                        self.leases.insert(name, Lease { holder, epoch });
+                        CommandResult::LeaseAcquired { epoch }
+                    }
+                },
+                Command::ReleaseLease {
+                    name,
+                    holder,
+                    epoch,
+                } => match self.leases.get(&name) {
+                    Some(existing) if existing.holder == holder && existing.epoch == epoch => {
+                        self.leases.remove(&name);
+                        CommandResult::LeaseReleased
+                    }
+                    _ => CommandResult::LeaseNotHeld,
+                },
+                Command::PutIfLease { key, value, lease } => {
+                    self.apply_put_if_lease(key, value, lease)
+                }
+            }
+        }
+
+        fn apply_transaction(&mut self, commands: Vec<TxnCommand>) -> CommandResult {
+            let mut working = self.clone();
+            let mut results = Vec::with_capacity(commands.len());
+            let mut applied = true;
+
+            for command in commands {
+                let result = working.apply_txn_command(command);
+                if is_failed_transaction_result(&result) {
+                    applied = false;
+                }
+                results.push(result);
+                if !applied {
+                    break;
+                }
+            }
+
+            if applied {
+                *self = working;
+            }
+
+            CommandResult::Transaction { results, applied }
+        }
+
+        fn apply_txn_command(&mut self, command: TxnCommand) -> CommandResult {
+            match command {
+                TxnCommand::Put { key, value } => self.apply(Command::Put { key, value }),
+                TxnCommand::CompareAndSwap {
+                    key,
+                    expected,
+                    value,
+                } => self.apply(Command::CompareAndSwap {
+                    key,
+                    expected,
+                    value,
+                }),
+                TxnCommand::PutIfLease { key, value, lease } => {
+                    self.apply_put_if_lease(key, value, lease)
+                }
+            }
+        }
+
+        fn apply_put_if_lease(
+            &mut self,
+            key: String,
+            value: String,
+            lease: LeaseGuard,
+        ) -> CommandResult {
+            let current = self.leases.get(&lease.name).cloned();
+            let written = current.as_ref().is_some_and(|current| {
+                current.holder == lease.holder && current.epoch == lease.epoch
+            });
+
+            if written {
+                self.values.insert(key, value);
+            }
+
+            CommandResult::LeaseWrite { current, written }
+        }
+    }
+
+    fn permutations(commands: Vec<Command>) -> Vec<Vec<Command>> {
+        fn permute(start: usize, commands: &mut Vec<Command>, histories: &mut Vec<Vec<Command>>) {
+            if start == commands.len() {
+                histories.push(commands.clone());
+                return;
+            }
+
+            for index in start..commands.len() {
+                commands.swap(start, index);
+                permute(start + 1, commands, histories);
+                commands.swap(start, index);
+            }
+        }
+
+        let mut histories = Vec::new();
+        let mut commands = commands;
+        permute(0, &mut commands, &mut histories);
+        histories
     }
 }
 

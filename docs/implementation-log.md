@@ -23,9 +23,10 @@ Status:
 - [ ] P4: Snapshots, compaction, log garbage collection, and recovery hardening.
   - [x] P4a: Durable node snapshots and command-log compaction after snapshot install.
   - [x] P4b: Checksummed durable snapshots and log frames with corruption detection.
-- [ ] P5: Transactional KV, lease API hardening, and serializability tests.
+- [x] P5: Transactional KV, lease API hardening, and serializability tests.
   - [x] P5a: Atomic KV transactions with CAS-guarded rollback semantics.
   - [x] P5b: Lease inspection and lease-guarded KV writes with rollback semantics.
+  - [x] P5c: Model-based serializability coverage for KV, leases, transactions, and request IDs.
 - [ ] P6: Membership reconfiguration, bootstrap/join/remove flows, and placement hooks.
 - [ ] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
 - [ ] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
@@ -265,6 +266,31 @@ Scope:
 - Extended the live test with successful and rejected lease-guarded writes plus a failed lease-guarded transaction rollback.
 - Added formal coverage for the lease-guarded write invariant.
 - Documented the lease-guarded API contract in the README and formal verification notes.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-kv -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+- `scripts/verify-formal.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P5c: Application Serializability Tests
+
+Scope:
+
+- Added an independent serial model for the KV state-machine test suite.
+- Checked every permutation of a small mixed history containing lease acquire, lease-guarded write, transaction, CAS, and read commands against the serial model.
+- Added explicit duplicate-request-ID serial replay coverage for transactional side effects.
 
 Proof:
 
