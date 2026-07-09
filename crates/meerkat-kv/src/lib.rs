@@ -122,6 +122,7 @@ pub struct Lease {
 }
 
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(not(kani), derive(Deserialize, Eq, PartialEq, Serialize))]
 pub struct KvState {
     values: HashMap<String, String>,
     leases: HashMap<String, Lease>,

@@ -88,6 +88,8 @@ test "$("$BIN" stale-get --node http://127.0.0.1:7203 idem)" = 'Some("changed")'
 
 kill "$PID1"
 wait "$PID1" 2>/dev/null || true
+test -s "$DATA_DIR/node1/node-1-snapshot.json"
+rm -f "$DATA_DIR/node1/node-1-commands.jsonl"
 RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --leader 1 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node1" "${PEERS[@]}" >"$LOG_DIR/node1-restart.log" 2>&1 &
 PID1="$!"
 PIDS="$PID1 $PID2 $PID3"

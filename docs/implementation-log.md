@@ -21,6 +21,7 @@ Status:
 - [ ] P3: Durable replicated log catch-up, anti-entropy, pipelining, and automatic batching.
   - [x] P3a: Peer-only decided-log catch-up batches and on-proposal catch-up.
 - [ ] P4: Snapshots, compaction, log garbage collection, and recovery hardening.
+  - [x] P4a: Durable node snapshots and command-log compaction after snapshot install.
 - [ ] P5: Transactional KV, lease API hardening, and serializability tests.
 - [ ] P6: Membership reconfiguration, bootstrap/join/remove flows, and placement hooks.
 - [ ] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
@@ -155,6 +156,36 @@ Review:
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Accepted finding: catch-up originally fetched only one bounded batch, so a node lagging by more than the batch size plus proposal-attempt limit could reject valid writes before reaching a free slot. Fixed by draining catch-up batches until `next_apply` stops advancing and adding a multi-batch regression test.
 - Accepted finding: catch-up waited for every remote peer even though peer errors were ignored, putting a slow or down non-quorum peer on the write critical path. Fixed by stopping each catch-up batch after enough successful remote responses for the local quorum context and adding a slow-peer regression test.
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P4a: Durable Node Snapshots
+
+Scope:
+
+- Added a durable node snapshot containing KV state, pending decided slots, applied command history, applied results, and proposal/apply cursors.
+- Restored snapshots before replaying command-log tails during startup recovery.
+- Persisted snapshots atomically after applied-slot progress reaches the snapshot interval.
+- Compacted the command log after successful snapshot installation so replay can start from the snapshot plus later tail entries.
+- Extended unit coverage for snapshot restore and command-log compaction.
+- Extended the live test to delete node 1's command log before restart and verify the node still serves state restored from its snapshot.
+- Documented snapshot plus log-tail recovery in the README.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-kv -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+- `scripts/verify-formal.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Accepted finding: deriving serde/equality traits for `KvState` unconditionally broke the `cfg(kani)` `SmallMap` build used by formal verification. Fixed by gating the new snapshot-only derives to non-Kani builds and rerunning `scripts/verify-formal.sh`.
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:

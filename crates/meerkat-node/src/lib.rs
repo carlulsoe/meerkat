@@ -31,6 +31,7 @@ const HIGHEST_PRIORITY: Priority = u64::MAX;
 const STEP_LIMIT: Step = 4 * 256;
 const DECISION_BATCH_LIMIT: usize = 256;
 const CATCH_UP_BATCH_LIMIT: usize = 1024;
+const SNAPSHOT_INTERVAL: Slot = 8;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Peer {
@@ -65,9 +66,11 @@ struct NodeState {
     decided: BTreeMap<Slot, Command>,
     applied_commands: BTreeMap<Slot, Command>,
     applied_results: BTreeMap<Slot, CommandResult>,
+    snapshot_path: Option<PathBuf>,
     command_log_path: Option<PathBuf>,
     record_log_path: Option<PathBuf>,
     persisted_slots: HashSet<Slot>,
+    last_snapshot_next_apply: Slot,
     next_apply: Slot,
     next_propose: Slot,
 }
@@ -130,6 +133,16 @@ pub struct Health {
     pub id: NodeId,
     pub next_apply: Slot,
     pub next_propose: Slot,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct NodeSnapshot {
+    next_apply: Slot,
+    next_propose: Slot,
+    kv: KvState,
+    decided: BTreeMap<Slot, Command>,
+    applied_commands: BTreeMap<Slot, Command>,
+    applied_results: BTreeMap<Slot, CommandResult>,
 }
 
 impl AppState {
@@ -725,7 +738,99 @@ impl NodeState {
         }
 
         self.next_propose = self.next_propose.max(self.next_apply);
+        self.persist_snapshot_if_due()?;
         Ok(requested_result.unwrap_or(CommandResult::Pending { slot }))
+    }
+
+    fn persist_snapshot_if_due(&mut self) -> Result<()> {
+        if self.snapshot_path.is_none() {
+            return Ok(());
+        }
+        if self.next_apply < self.last_snapshot_next_apply + SNAPSHOT_INTERVAL {
+            return Ok(());
+        }
+
+        self.persist_snapshot()
+    }
+
+    fn persist_snapshot(&mut self) -> Result<()> {
+        let Some(path) = &self.snapshot_path else {
+            return Ok(());
+        };
+        let snapshot = NodeSnapshot {
+            next_apply: self.next_apply,
+            next_propose: self.next_propose,
+            kv: self.kv.clone(),
+            decided: self.decided.clone(),
+            applied_commands: self.applied_commands.clone(),
+            applied_results: self.applied_results.clone(),
+        };
+        let temp_path = path.with_extension("json.tmp");
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&temp_path)
+                .with_context(|| format!("open snapshot temp {}", temp_path.display()))?;
+            serde_json::to_writer(&mut file, &snapshot).context("encode node snapshot")?;
+            writeln!(file).with_context(|| format!("write snapshot {}", temp_path.display()))?;
+            file.sync_all()
+                .with_context(|| format!("sync snapshot temp {}", temp_path.display()))?;
+        }
+        fs::rename(&temp_path, path).with_context(|| {
+            format!(
+                "install snapshot {} over {}",
+                temp_path.display(),
+                path.display()
+            )
+        })?;
+        sync_parent_dir(path)?;
+
+        self.last_snapshot_next_apply = self.next_apply;
+        self.compact_command_log_after_snapshot()
+    }
+
+    fn compact_command_log_after_snapshot(&mut self) -> Result<()> {
+        let Some(path) = &self.command_log_path else {
+            return Ok(());
+        };
+        let temp_path = path.with_extension("jsonl.tmp");
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&temp_path)
+                .with_context(|| format!("open compacted command log {}", temp_path.display()))?;
+            for (slot, command) in &self.decided {
+                let line = serde_json::to_string(&ApplyRequest {
+                    slot: *slot,
+                    command: command.clone(),
+                })
+                .context("encode compacted command log entry")?;
+                writeln!(file, "{line}").with_context(|| {
+                    format!("write compacted command log {}", temp_path.display())
+                })?;
+            }
+            file.sync_all()
+                .with_context(|| format!("sync compacted command log {}", temp_path.display()))?;
+        }
+        fs::rename(&temp_path, path).with_context(|| {
+            format!(
+                "install compacted command log {} over {}",
+                temp_path.display(),
+                path.display()
+            )
+        })?;
+        sync_parent_dir(path)?;
+        self.persisted_slots = self
+            .applied_commands
+            .keys()
+            .chain(self.decided.keys())
+            .copied()
+            .collect();
+        Ok(())
     }
 
     fn persist_decision(&mut self, slot: Slot, command: &Command) -> Result<()> {
@@ -835,6 +940,7 @@ impl HedgePeerStats {
 }
 
 fn load_node_state(id: NodeId, data_dir: Option<&FsPath>) -> Result<NodeState> {
+    let snapshot_path = data_dir.map(|dir| dir.join(format!("node-{id}-snapshot.json")));
     let command_log_path = data_dir.map(|dir| dir.join(format!("node-{id}-commands.jsonl")));
     let record_log_path = data_dir.map(|dir| dir.join(format!("node-{id}-records.jsonl")));
     if let Some(dir) = data_dir {
@@ -847,12 +953,36 @@ fn load_node_state(id: NodeId, data_dir: Option<&FsPath>) -> Result<NodeState> {
         decided: BTreeMap::new(),
         applied_commands: BTreeMap::new(),
         applied_results: BTreeMap::new(),
+        snapshot_path: None,
         command_log_path: None,
         record_log_path: None,
         persisted_slots: HashSet::new(),
+        last_snapshot_next_apply: 0,
         next_apply: 0,
         next_propose: 0,
     };
+
+    if let Some(path) = &snapshot_path {
+        if path.exists() {
+            let file = fs::File::open(path)
+                .with_context(|| format!("open snapshot {}", path.display()))?;
+            let snapshot: NodeSnapshot = serde_json::from_reader(file)
+                .with_context(|| format!("decode snapshot {}", path.display()))?;
+            state.kv = snapshot.kv;
+            state.decided = snapshot.decided;
+            state.applied_commands = snapshot.applied_commands;
+            state.applied_results = snapshot.applied_results;
+            state.next_apply = snapshot.next_apply;
+            state.next_propose = snapshot.next_propose.max(snapshot.next_apply);
+            state.last_snapshot_next_apply = snapshot.next_apply;
+            state.persisted_slots = state
+                .applied_commands
+                .keys()
+                .chain(state.decided.keys())
+                .copied()
+                .collect();
+        }
+    }
 
     if let Some(path) = &record_log_path {
         if path.exists() {
@@ -901,9 +1031,20 @@ fn load_node_state(id: NodeId, data_dir: Option<&FsPath>) -> Result<NodeState> {
         }
     }
 
+    state.snapshot_path = snapshot_path;
     state.command_log_path = command_log_path;
     state.record_log_path = record_log_path;
     Ok(state)
+}
+
+fn sync_parent_dir(path: &FsPath) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    fs::File::open(parent)
+        .with_context(|| format!("open parent dir {}", parent.display()))?
+        .sync_all()
+        .with_context(|| format!("sync parent dir {}", parent.display()))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1320,6 +1461,23 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
 
+    fn empty_node_state() -> NodeState {
+        NodeState {
+            recorder: Recorder::new(1),
+            kv: KvState::default(),
+            decided: BTreeMap::new(),
+            applied_commands: BTreeMap::new(),
+            applied_results: BTreeMap::new(),
+            snapshot_path: None,
+            command_log_path: None,
+            record_log_path: None,
+            persisted_slots: HashSet::new(),
+            last_snapshot_next_apply: 0,
+            next_apply: 0,
+            next_propose: 0,
+        }
+    }
+
     #[test]
     fn rejects_duplicate_peer_ids() {
         let result = AppState::new(NodeConfig {
@@ -1512,18 +1670,7 @@ mod tests {
 
     #[test]
     fn apply_decision_returns_requested_slot_result_when_draining_buffered_slots() {
-        let mut state = NodeState {
-            recorder: Recorder::new(1),
-            kv: KvState::default(),
-            decided: BTreeMap::new(),
-            applied_commands: BTreeMap::new(),
-            applied_results: BTreeMap::new(),
-            command_log_path: None,
-            record_log_path: None,
-            persisted_slots: HashSet::new(),
-            next_apply: 0,
-            next_propose: 0,
-        };
+        let mut state = empty_node_state();
 
         let future = state
             .apply_decision(
@@ -1546,18 +1693,7 @@ mod tests {
 
     #[test]
     fn decisions_since_exports_applied_and_pending_decisions() {
-        let mut state = NodeState {
-            recorder: Recorder::new(1),
-            kv: KvState::default(),
-            decided: BTreeMap::new(),
-            applied_commands: BTreeMap::new(),
-            applied_results: BTreeMap::new(),
-            command_log_path: None,
-            record_log_path: None,
-            persisted_slots: HashSet::new(),
-            next_apply: 0,
-            next_propose: 0,
-        };
+        let mut state = empty_node_state();
         let applied = Command::Put {
             key: "applied".into(),
             value: "yes".into(),
@@ -1754,18 +1890,7 @@ mod tests {
 
     #[test]
     fn apply_decision_rejects_conflicting_decisions() {
-        let mut state = NodeState {
-            recorder: Recorder::new(1),
-            kv: KvState::default(),
-            decided: BTreeMap::new(),
-            applied_commands: BTreeMap::new(),
-            applied_results: BTreeMap::new(),
-            command_log_path: None,
-            record_log_path: None,
-            persisted_slots: HashSet::new(),
-            next_apply: 0,
-            next_propose: 0,
-        };
+        let mut state = empty_node_state();
 
         state
             .apply_decision(
@@ -1849,6 +1974,46 @@ mod tests {
 
         assert_eq!(restored.kv.stale_value("persisted"), Some("yes"));
         assert_eq!(restored.next_apply, 1);
+    }
+
+    #[test]
+    fn snapshot_restores_applied_state_and_compacts_command_log() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let path = tempdir.path();
+        let mut state = load_node_state(1, Some(path)).unwrap();
+
+        for slot in 0..SNAPSHOT_INTERVAL {
+            state
+                .apply_decision(
+                    slot,
+                    Command::Put {
+                        key: format!("k{slot}"),
+                        value: format!("v{slot}"),
+                    },
+                )
+                .unwrap();
+        }
+
+        let snapshot_path = path.join("node-1-snapshot.json");
+        let command_log_path = path.join("node-1-commands.jsonl");
+
+        assert!(snapshot_path.exists());
+        assert_eq!(fs::read_to_string(&command_log_path).unwrap(), "");
+
+        let restored = load_node_state(1, Some(path)).unwrap();
+
+        assert_eq!(restored.next_apply, SNAPSHOT_INTERVAL);
+        assert_eq!(restored.kv.stale_value("k7"), Some("v7"));
+        assert_eq!(
+            restored
+                .applied_commands
+                .get(&(SNAPSHOT_INTERVAL - 1))
+                .cloned(),
+            Some(Command::Put {
+                key: "k7".into(),
+                value: "v7".into()
+            })
+        );
     }
 
     #[test]
