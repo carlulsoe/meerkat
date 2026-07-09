@@ -1,11 +1,11 @@
 # Meerkat Operations Runbook
 
-This runbook describes the operational path supported by the current implementation. It assumes a static cluster manifest, per-node data directories, separate client and cluster tokens, and per-node HMAC signing keys.
+This runbook describes the operational path supported by the current implementation. It assumes a static cluster manifest, per-node data directories, separate client and cluster tokens, per-node HMAC signing keys, and node-local TLS certificate/key files when HTTPS listeners are enabled.
 
 ## Startup
 
 1. Create or update the shared cluster manifest with `cluster-join`, `cluster-remove`, and `cluster-set-leader`.
-2. Start each node with `--cluster-config`, `--data-dir`, `--cluster-token`, `--client-token`, `--node-signing-key`, and one `--peer-signing-key id=key` entry for each remote node.
+2. Start each node with `--cluster-config`, `--data-dir`, `--cluster-token`, `--client-token`, `--node-signing-key`, and one `--peer-signing-key id=key` entry for each remote node. Add `--tls-cert <cert.pem> --tls-key <key.pem>` when serving HTTPS.
 3. Confirm each process serves `/health`, `/ready`, and `/metrics`.
 4. Run `meerkat-node cluster-doctor --cluster-config <path>` and require `"operational": true` before admitting client traffic.
 
@@ -23,6 +23,13 @@ This runbook describes the operational path supported by the current implementat
 - Use `RUST_LOG=meerkat_node=debug,tower_http=debug` only during targeted debugging, because peer RPCs and catch-up traffic can be noisy under load.
 - Keep client and cluster tokens out of log aggregation queries and dashboards. The current tracing layer records request metadata and response outcomes, not request bodies.
 - Correlate client retries with explicit `--request-id` values when reproducing idempotency or CAS behavior.
+
+## TLS
+
+- Use HTTPS peer URLs in the manifest for non-loopback deployments.
+- Keep certificate and private-key paths out of the manifest; supply them per node with `--tls-cert` and `--tls-key`.
+- Rotate certificates by restarting the node with the new certificate/key pair, then running `cluster-doctor`.
+- Current TLS support encrypts the listener but does not enforce peer client certificates. Keep HMAC peer signatures enabled; mTLS remains a separate production-hardening item.
 
 ## Manifest Reloads
 

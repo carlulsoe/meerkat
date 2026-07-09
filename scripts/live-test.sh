@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT/target/debug/meerkat-node"
 LOG_DIR="$(mktemp -d)"
 DATA_DIR="$LOG_DIR/data"
+PIDS=""
 
 cleanup() {
   status="$?"
@@ -48,6 +49,28 @@ message = f"{method}\n{path}\n{node_id}\n{timestamp}\n".encode()
 print(hmac.new(key.encode(), message, hashlib.sha256).hexdigest())
 PY
 }
+
+TLS_CERT="$LOG_DIR/tls-cert.pem"
+TLS_KEY="$LOG_DIR/tls-key.pem"
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout "$TLS_KEY" \
+  -out "$TLS_CERT" \
+  -subj "/CN=localhost" \
+  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+  -days 1 >/dev/null 2>&1
+RUST_LOG=warn "$BIN" serve --id 9 --bind 127.0.0.1:7443 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --peer 9=https://127.0.0.1:7443 --tls-cert "$TLS_CERT" --tls-key "$TLS_KEY" >"$LOG_DIR/node-tls.log" 2>&1 &
+PID_TLS="$!"
+PIDS="$PIDS $PID_TLS"
+for _ in $(seq 1 100); do
+  if curl -kfs "https://127.0.0.1:7443/health" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.05
+done
+curl -kfsS "https://127.0.0.1:7443/health" | tee "$LOG_DIR/tls-health.out" >/dev/null
+grep -q '"id":9' "$LOG_DIR/tls-health.out"
+kill "$PID_TLS"
+wait "$PID_TLS" 2>/dev/null || true
 
 cat >"$CLUSTER_CONFIG" <<JSON
 {

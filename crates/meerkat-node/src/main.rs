@@ -10,7 +10,8 @@ use meerkat_node::{
     backup_node_data, fetch_cluster_status, fetch_health, fetch_metrics, fetch_readiness,
     force_remote_snapshot, load_cluster_manifest, parse_peer, read_cluster_manifest, read_stale,
     reload_cluster, restore_node_data, serve, submit_to_any, write_cluster_manifest, ClusterMember,
-    NodeConfig, Placement, DEFAULT_MAX_CLIENT_REQUEST_BYTES, DEFAULT_MAX_PEER_REQUEST_BYTES,
+    NodeConfig, NodeTlsConfig, Placement, DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+    DEFAULT_MAX_PEER_REQUEST_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -58,6 +59,10 @@ enum Commands {
         max_peer_request_bytes: usize,
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
         #[arg(long)]
         cluster_config: Option<PathBuf>,
         #[arg(long = "peer")]
@@ -234,6 +239,8 @@ async fn main() -> Result<()> {
             max_client_request_bytes,
             max_peer_request_bytes,
             data_dir,
+            tls_cert,
+            tls_key,
             cluster_config,
             peers,
         } => {
@@ -274,6 +281,7 @@ async fn main() -> Result<()> {
                     peers,
                 },
                 bind,
+                tls_config_from_args(tls_cert, tls_key)?,
             )
             .await
         }
@@ -608,6 +616,21 @@ fn parse_peer_signing_keys(raws: &[String]) -> Result<HashMap<u64, Vec<String>>>
     Ok(parsed)
 }
 
+fn tls_config_from_args(
+    cert_path: Option<PathBuf>,
+    key_path: Option<PathBuf>,
+) -> Result<Option<NodeTlsConfig>> {
+    match (cert_path, key_path) {
+        (Some(cert_path), Some(key_path)) => Ok(Some(NodeTlsConfig {
+            cert_path,
+            key_path,
+        })),
+        (None, None) => Ok(None),
+        (Some(_), None) => bail!("--tls-cert requires --tls-key"),
+        (None, Some(_)) => bail!("--tls-key requires --tls-cert"),
+    }
+}
+
 fn required_token(token: Option<&str>) -> Result<&str> {
     token
         .ok_or_else(|| anyhow::anyhow!("client token required via --token or MEERKAT_CLIENT_TOKEN"))
@@ -734,6 +757,30 @@ mod tests {
             panic!("expected serve command");
         };
         assert!(node_signing_key.is_empty());
+    }
+
+    #[test]
+    fn parses_tls_config_pair() {
+        let config = tls_config_from_args(Some("cert.pem".into()), Some("key.pem".into()))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            config,
+            NodeTlsConfig {
+                cert_path: "cert.pem".into(),
+                key_path: "key.pem".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_partial_tls_config() {
+        let error = tls_config_from_args(Some("cert.pem".into()), None).unwrap_err();
+        assert!(error.to_string().contains("--tls-cert requires --tls-key"));
+
+        let error = tls_config_from_args(None, Some("key.pem".into())).unwrap_err();
+        assert!(error.to_string().contains("--tls-key requires --tls-cert"));
     }
 
     #[test]

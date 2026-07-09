@@ -37,6 +37,7 @@ Status:
   - [x] P7b: HMAC-signed peer RPCs with timestamp replay window.
   - [x] P7c: Peer signing key rotation keyrings.
   - [x] P7d: Configurable HTTP request body limits.
+  - [x] P7e: Optional HTTPS listener TLS.
 - [x] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
   - [x] P8a: Readiness and Prometheus-style metrics endpoints.
   - [x] P8b: Offline durable node backup and restore tooling.
@@ -540,6 +541,33 @@ Proof:
 Review:
 
 - Accepted finding: applying one global body cap to both client `/command` and larger peer protocol envelopes could let a client request pass the edge cap but fail internal replication. Fixed by splitting client and peer/admin caps and validating explicit envelope headroom.
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P7e: HTTPS Listener TLS
+
+Scope:
+
+- Added optional `--tls-cert` and `--tls-key` serve flags for running a node listener over HTTPS.
+- Added `NodeTlsConfig` and an `axum-server` rustls serve path while preserving the existing loopback HTTP default.
+- Kept graceful shutdown behavior for the TLS server path through `axum_server::Handle`.
+- Added CLI validation and tests requiring certificate and key paths to be supplied together.
+- Extended the live test with a self-signed HTTPS node smoke check against `/health`.
+- Documented TLS listener usage, runbook handling, and the remaining mTLS gap.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 

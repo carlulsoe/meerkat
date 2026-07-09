@@ -91,6 +91,12 @@ pub struct NodeConfig {
     pub peers: Vec<Peer>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NodeTlsConfig {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     config: Arc<StdMutex<NodeConfig>>,
@@ -2042,15 +2048,50 @@ fn is_loopback_host(host: Option<&str>) -> bool {
     matches!(host, Some("localhost" | "127.0.0.1" | "::1" | "[::1]"))
 }
 
-pub async fn serve(config: NodeConfig, bind: SocketAddr) -> Result<()> {
+pub async fn serve(
+    config: NodeConfig,
+    bind: SocketAddr,
+    tls_config: Option<NodeTlsConfig>,
+) -> Result<()> {
     let state = AppState::new(config)?;
+    let router = state.router();
+
+    if let Some(tls_config) = tls_config {
+        let server_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(
+            &tls_config.cert_path,
+            &tls_config.key_path,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "load TLS certificate {} and key {}",
+                tls_config.cert_path.display(),
+                tls_config.key_path.display()
+            )
+        })?;
+        let handle = axum_server::Handle::new();
+        spawn_axum_server_shutdown(handle.clone());
+        return axum_server::bind_rustls(bind, server_config)
+            .handle(handle)
+            .serve(router.into_make_service())
+            .await
+            .context("serve TLS node");
+    }
+
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("bind {bind}"))?;
-    axum::serve(listener, state.router())
+    axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("serve node")
+}
+
+fn spawn_axum_server_shutdown(handle: axum_server::Handle<SocketAddr>) {
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        handle.graceful_shutdown(Some(Duration::from_secs(10)));
+    });
 }
 
 pub async fn submit(
