@@ -72,7 +72,6 @@ Proof:
 Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
-- Accepted finding: successful peers were sorted primarily by raw latency, so a once-fast peer could remain ahead after repeated later failures. Fixed by folding failures into the effective latency score and adding a regression test.
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:
@@ -125,6 +124,7 @@ Proof:
 Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Accepted finding: successful peers were sorted primarily by raw latency, so a once-fast peer could remain ahead after repeated later failures. Fixed by folding failures into the effective latency score and adding a regression test.
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:
