@@ -6,8 +6,8 @@ use std::net::SocketAddr;
 use std::path::{Path as FsPath, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use axum::extract::{Path, State};
@@ -53,6 +53,7 @@ pub struct AppState {
     client: Client,
     inner: Arc<Mutex<NodeState>>,
     client_command_lock: Arc<Mutex<()>>,
+    hedge_observations: Arc<StdMutex<HedgeObservations>>,
 }
 
 #[derive(Debug)]
@@ -67,6 +68,25 @@ struct NodeState {
     persisted_slots: HashSet<Slot>,
     next_apply: Slot,
     next_propose: Slot,
+}
+
+#[derive(Debug)]
+struct HedgeAttemptSuccess {
+    peer_id: NodeId,
+    response: ClientResponse,
+    elapsed: Duration,
+}
+
+#[derive(Clone, Debug, Default)]
+struct HedgeObservations {
+    peers: HashMap<NodeId, HedgePeerStats>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct HedgePeerStats {
+    successes: u64,
+    failures: u64,
+    latency_score_micros: u128,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -131,6 +151,7 @@ impl AppState {
             inner: Arc::new(Mutex::new(node_state)),
             config: Arc::new(config),
             client_command_lock: Arc::new(Mutex::new(())),
+            hedge_observations: Arc::new(StdMutex::new(HedgeObservations::default())),
             client: Client::builder()
                 .timeout(Duration::from_secs(3))
                 .build()
@@ -232,20 +253,45 @@ impl AppState {
             let cancel_pending = Arc::clone(&cancel_pending);
             let request_id = request_id.clone();
             let command = command.clone();
+            let peer_id = peer.id;
 
-            if peer.id == self.config.id {
+            if peer_id == self.config.id {
                 let state = self.clone();
                 pending.push(tokio::spawn(async move {
-                    sleep_before_hedge(delay, &cancel_pending).await?;
-                    state.propose_client_command(request_id, command).await
+                    let result = async {
+                        sleep_before_hedge(delay, &cancel_pending).await?;
+                        let started = Instant::now();
+                        state
+                            .propose_client_command(request_id, command)
+                            .await
+                            .map(|response| HedgeAttemptSuccess {
+                                peer_id,
+                                response,
+                                elapsed: started.elapsed(),
+                            })
+                    }
+                    .await;
+                    (peer_id, result)
                 }));
             } else {
                 let client = self.client.clone();
                 let token = self.config.cluster_token.clone();
                 pending.push(tokio::spawn(async move {
-                    sleep_before_hedge(delay, &cancel_pending).await?;
-                    submit_local_command_to_peer(&client, &peer.url, &token, request_id, command)
+                    let result = async {
+                        sleep_before_hedge(delay, &cancel_pending).await?;
+                        let started = Instant::now();
+                        submit_local_command_to_peer(
+                            &client, &peer.url, &token, request_id, command,
+                        )
                         .await
+                        .map(|response| HedgeAttemptSuccess {
+                            peer_id,
+                            response,
+                            elapsed: started.elapsed(),
+                        })
+                    }
+                    .await;
+                    (peer_id, result)
                 }));
             }
         }
@@ -253,11 +299,15 @@ impl AppState {
         let mut last_error = None;
         while let Some(result) = pending.next().await {
             match result {
-                Ok(Ok(response)) => {
+                Ok((_peer_id, Ok(success))) => {
+                    self.record_hedge_success(success.peer_id, success.elapsed);
                     cancel_pending.store(true, Ordering::Release);
-                    return Ok(response);
+                    return Ok(success.response);
                 }
-                Ok(Err(error)) => last_error = Some(error),
+                Ok((peer_id, Err(error))) => {
+                    self.record_hedge_failure(peer_id);
+                    last_error = Some(error);
+                }
                 Err(error) => last_error = Some(anyhow!("hedged proposer task failed: {error}")),
             }
         }
@@ -266,7 +316,24 @@ impl AppState {
     }
 
     fn hedge_schedule(&self) -> Vec<Peer> {
-        hedged_peer_order(&self.config.peers, self.config.leader, self.config.id)
+        self.hedge_observations
+            .lock()
+            .expect("hedge observations lock poisoned")
+            .order_peers(&self.config.peers, self.config.leader, self.config.id)
+    }
+
+    fn record_hedge_success(&self, peer_id: NodeId, elapsed: Duration) {
+        self.hedge_observations
+            .lock()
+            .expect("hedge observations lock poisoned")
+            .record_success(peer_id, elapsed);
+    }
+
+    fn record_hedge_failure(&self, peer_id: NodeId) {
+        self.hedge_observations
+            .lock()
+            .expect("hedge observations lock poisoned")
+            .record_failure(peer_id);
     }
 
     async fn reserve_slot(&self) -> Slot {
@@ -559,6 +626,68 @@ impl NodeState {
         file.sync_data()
             .with_context(|| format!("sync record log {}", path.display()))?;
         Ok(())
+    }
+}
+
+impl HedgeObservations {
+    fn record_success(&mut self, peer_id: NodeId, elapsed: Duration) {
+        let stats = self.peers.entry(peer_id).or_default();
+        let elapsed_micros = elapsed.as_micros().max(1);
+        stats.latency_score_micros = if stats.successes == 0 {
+            elapsed_micros
+        } else {
+            ((stats.latency_score_micros * 7) + elapsed_micros) / 8
+        };
+        stats.successes += 1;
+    }
+
+    fn record_failure(&mut self, peer_id: NodeId) {
+        self.peers.entry(peer_id).or_default().failures += 1;
+    }
+
+    fn order_peers(&self, peers: &[Peer], leader: Option<NodeId>, local: NodeId) -> Vec<Peer> {
+        let mut ordered = hedged_peer_order(peers, leader, local);
+        let baseline = ordered
+            .iter()
+            .enumerate()
+            .map(|(index, peer)| (peer.id, index))
+            .collect::<HashMap<_, _>>();
+
+        ordered.sort_by(|left, right| {
+            let left_stats = self.peers.get(&left.id);
+            let right_stats = self.peers.get(&right.id);
+            match (
+                left_stats.is_some_and(|stats| stats.successes > 0),
+                right_stats.is_some_and(|stats| stats.successes > 0),
+            ) {
+                (true, true) => left_stats
+                    .unwrap()
+                    .effective_latency_score()
+                    .cmp(&right_stats.unwrap().effective_latency_score())
+                    .then_with(|| {
+                        left_stats
+                            .unwrap()
+                            .failures
+                            .cmp(&right_stats.unwrap().failures)
+                    })
+                    .then_with(|| baseline[&left.id].cmp(&baseline[&right.id])),
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                (false, false) => left_stats
+                    .map_or(0, |stats| stats.failures)
+                    .cmp(&right_stats.map_or(0, |stats| stats.failures))
+                    .then_with(|| baseline[&left.id].cmp(&baseline[&right.id])),
+            }
+        });
+
+        ordered
+    }
+}
+
+impl HedgePeerStats {
+    fn effective_latency_score(&self) -> u128 {
+        let penalty_multiplier = u128::from(self.failures).saturating_add(1);
+        self.latency_score_micros.saturating_mul(penalty_multiplier)
     }
 }
 
@@ -1090,6 +1219,120 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(ordered, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn hedge_observations_keep_static_order_before_successes() {
+        let peers = vec![
+            Peer {
+                id: 2,
+                url: "http://127.0.0.1:2".into(),
+            },
+            Peer {
+                id: 1,
+                url: "http://127.0.0.1:1".into(),
+            },
+            Peer {
+                id: 3,
+                url: "http://127.0.0.1:3".into(),
+            },
+        ];
+
+        let ordered = HedgeObservations::default()
+            .order_peers(&peers, Some(1), 2)
+            .into_iter()
+            .map(|peer| peer.id)
+            .collect::<Vec<_>>();
+
+        assert_eq!(ordered, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn hedge_observations_promote_successful_low_latency_peer() {
+        let peers = vec![
+            Peer {
+                id: 1,
+                url: "http://127.0.0.1:1".into(),
+            },
+            Peer {
+                id: 2,
+                url: "http://127.0.0.1:2".into(),
+            },
+            Peer {
+                id: 3,
+                url: "http://127.0.0.1:3".into(),
+            },
+        ];
+        let mut observations = HedgeObservations::default();
+
+        observations.record_success(1, Duration::from_millis(40));
+        observations.record_success(2, Duration::from_millis(4));
+
+        let ordered = observations
+            .order_peers(&peers, Some(1), 3)
+            .into_iter()
+            .map(|peer| peer.id)
+            .collect::<Vec<_>>();
+
+        assert_eq!(ordered, vec![2, 1, 3]);
+    }
+
+    #[test]
+    fn hedge_observations_demote_failed_peer_without_successes() {
+        let peers = vec![
+            Peer {
+                id: 1,
+                url: "http://127.0.0.1:1".into(),
+            },
+            Peer {
+                id: 2,
+                url: "http://127.0.0.1:2".into(),
+            },
+            Peer {
+                id: 3,
+                url: "http://127.0.0.1:3".into(),
+            },
+        ];
+        let mut observations = HedgeObservations::default();
+
+        observations.record_failure(1);
+
+        let ordered = observations
+            .order_peers(&peers, Some(1), 2)
+            .into_iter()
+            .map(|peer| peer.id)
+            .collect::<Vec<_>>();
+
+        assert_eq!(ordered, vec![2, 3, 1]);
+    }
+
+    #[test]
+    fn hedge_observations_penalize_failures_after_successes() {
+        let peers = vec![
+            Peer {
+                id: 1,
+                url: "http://127.0.0.1:1".into(),
+            },
+            Peer {
+                id: 2,
+                url: "http://127.0.0.1:2".into(),
+            },
+        ];
+        let mut observations = HedgeObservations::default();
+
+        observations.record_success(1, Duration::from_millis(4));
+        observations.record_success(2, Duration::from_millis(20));
+        for _ in 0..5 {
+            observations.record_failure(1);
+        }
+
+        let ordered = observations
+            .order_peers(&peers, Some(1), 2)
+            .into_iter()
+            .map(|peer| peer.id)
+            .collect::<Vec<_>>();
+
+        assert_eq!(ordered, vec![2, 1]);
     }
 
     #[test]

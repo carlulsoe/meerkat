@@ -17,6 +17,7 @@ Status:
   - [x] P1a: Runtime OS-backed priorities and explicit client hedge-delay scheduling.
   - [x] P1b: Server-side hedged proposer activation.
 - [ ] P2: Adaptive leader and hedging optimization.
+  - [x] P2a: In-memory adaptive server-side hedge ordering from observed proposer outcomes.
 - [ ] P3: Durable replicated log catch-up, anti-entropy, pipelining, and automatic batching.
 - [ ] P4: Snapshots, compaction, log garbage collection, and recovery hardening.
 - [ ] P5: Transactional KV, lease API hardening, and serializability tests.
@@ -70,6 +71,7 @@ Proof:
 Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Accepted finding: successful peers were sorted primarily by raw latency, so a once-fast peer could remain ahead after repeated later failures. Fixed by folding failures into the effective latency score and adding a regression test.
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:
@@ -90,6 +92,32 @@ Scope:
 Proof:
 
 - `cargo fmt --check`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P2a: Adaptive Server-Side Hedge Ordering
+
+Scope:
+
+- Added per-node in-memory hedge observations for proposer successes, active-proposal latency, and failures.
+- Changed server-side hedged `/command` handling to record the winning proposer and feed future hedge schedules from observed outcomes.
+- Preserved the configured leader, local node, then configured-peer order as the cold-start schedule before observations are available.
+- Added deterministic unit coverage for cold-start ordering, low-latency peer promotion, and failed-peer demotion.
+- Documented the adaptive scheduling behavior in the README.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
 - `cargo test`
 - `scripts/live-test.sh`
 
