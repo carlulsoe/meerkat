@@ -7,15 +7,16 @@ use std::path::{Path as FsPath, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
+use axum::http::{header::CONTENT_TYPE, HeaderMap};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use hmac::{Hmac, Mac};
 use meerkat_kv::{Command, CommandResult, KvState, RequestId};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use quepaxa_core::{
@@ -25,8 +26,11 @@ use rand::{rngs::OsRng, RngCore};
 use reqwest::Client;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use tokio::sync::Mutex;
 use tower_http::trace::TraceLayer;
+
+type HmacSha256 = Hmac<Sha256>;
 
 const DURABLE_FORMAT_VERSION: u32 = 1;
 const HIGHEST_PRIORITY: Priority = u64::MAX;
@@ -34,6 +38,7 @@ const STEP_LIMIT: Step = 4 * 256;
 const DECISION_BATCH_LIMIT: usize = 256;
 const CATCH_UP_BATCH_LIMIT: usize = 1024;
 const SNAPSHOT_INTERVAL: Slot = 8;
+const PEER_SIGNATURE_WINDOW: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Peer {
@@ -72,6 +77,8 @@ pub struct NodeConfig {
     pub hedge_delay: Duration,
     pub cluster_token: String,
     pub client_token: String,
+    pub node_signing_key: String,
+    pub peer_signing_keys: HashMap<NodeId, String>,
     pub data_dir: Option<PathBuf>,
     pub cluster_config_path: Option<PathBuf>,
     pub peers: Vec<Peer>,
@@ -360,9 +367,10 @@ impl AppState {
             let client = self.client.clone();
             let token = config.cluster_token.clone();
             let sender = config.id;
+            let signing_key = config.node_signing_key.clone();
             let peer = peer.clone();
             pending.push(async move {
-                fetch_decisions_from_peer(&client, &peer.url, &token, sender, from)
+                fetch_decisions_from_peer(&client, &peer.url, &token, sender, &signing_key, from)
                     .await
                     .map(|batch| (peer.id, batch))
             });
@@ -477,12 +485,19 @@ impl AppState {
                 let client = self.client.clone();
                 let token = config.cluster_token.clone();
                 let sender = config.id;
+                let signing_key = config.node_signing_key.clone();
                 pending.push(tokio::spawn(async move {
                     let result = async {
                         sleep_before_hedge(delay, &cancel_pending).await?;
                         let started = Instant::now();
                         submit_local_command_to_peer(
-                            &client, &peer.url, &token, sender, request_id, command,
+                            &client,
+                            &peer.url,
+                            &token,
+                            sender,
+                            &signing_key,
+                            request_id,
+                            command,
                         )
                         .await
                         .map(|response| HedgeAttemptSuccess {
@@ -652,15 +667,20 @@ impl AppState {
                 let url = peer.url.clone();
                 let peer_id = peer.id;
                 let sender = config.id;
+                let signing_key = config.node_signing_key.clone();
                 pending.push(Box::pin(async move {
-                    let response = client
-                        .post(format!("{url}/record"))
-                        .header("x-meerkat-cluster-token", token)
-                        .header("x-meerkat-node-id", sender.to_string())
-                        .json(&request)
-                        .send()
-                        .await
-                        .with_context(|| format!("record peer {peer_id} send"))?;
+                    let response = signed_json_request(
+                        &client,
+                        reqwest::Method::POST,
+                        &url,
+                        "/record",
+                        &token,
+                        sender,
+                        &signing_key,
+                        &request,
+                    )
+                    .await
+                    .with_context(|| format!("record peer {peer_id} send"))?;
                     if !response.status().is_success() {
                         let status = response.status();
                         let body = response.text().await.unwrap_or_default();
@@ -715,15 +735,20 @@ impl AppState {
         let config = self.config();
 
         for peer in config.peers.iter().filter(|peer| peer.id != config.id) {
-            let _ = self
-                .client
-                .post(format!("{}/apply", peer.url))
-                .header("x-meerkat-cluster-token", &config.cluster_token)
-                .header("x-meerkat-node-id", config.id.to_string())
-                .json(&request)
-                .send()
-                .await
-                .and_then(|response| response.error_for_status());
+            let response = signed_json_request(
+                &self.client,
+                reqwest::Method::POST,
+                &peer.url,
+                "/apply",
+                &config.cluster_token,
+                config.id,
+                &config.node_signing_key,
+                &request,
+            )
+            .await;
+            if let Ok(response) = response {
+                let _ = response.error_for_status();
+            }
         }
 
         if matches!(result, CommandResult::Pending { .. }) {
@@ -1217,6 +1242,34 @@ fn validate_node_config(config: &NodeConfig) -> Result<()> {
     if config.cluster_token.trim().is_empty() || config.client_token.trim().is_empty() {
         bail!("cluster token and client token must be non-empty");
     }
+    let remote_peers = config
+        .peers
+        .iter()
+        .filter(|peer| peer.id != config.id)
+        .map(|peer| peer.id)
+        .collect::<HashSet<_>>();
+    if !remote_peers.is_empty() && config.node_signing_key.trim().is_empty() {
+        bail!("node signing key must be non-empty when remote peers are configured");
+    }
+    for peer_id in &remote_peers {
+        let Some(key) = config.peer_signing_keys.get(peer_id) else {
+            bail!("missing signing key for peer node id {peer_id}");
+        };
+        if key.trim().is_empty() {
+            bail!("signing key for peer node id {peer_id} must be non-empty");
+        }
+    }
+    for peer_id in config.peer_signing_keys.keys() {
+        if *peer_id == config.id {
+            bail!(
+                "peer signing keys must not include this node id {}",
+                config.id
+            );
+        }
+        if !remote_peers.contains(peer_id) {
+            bail!("signing key configured for unknown peer node id {peer_id}");
+        }
+    }
     Ok(())
 }
 
@@ -1449,20 +1502,25 @@ async fn submit_local_command_to_peer(
     node: &str,
     token: &str,
     sender: NodeId,
+    signing_key: &str,
     request_id: RequestId,
     command: Command,
 ) -> Result<ClientResponse> {
-    let response = client
-        .post(format!("{}/command/local", node.trim_end_matches('/')))
-        .header("x-meerkat-cluster-token", token)
-        .header("x-meerkat-node-id", sender.to_string())
-        .json(&ClientCommand {
+    let response = signed_json_request(
+        client,
+        reqwest::Method::POST,
+        node,
+        "/command/local",
+        token,
+        sender,
+        signing_key,
+        &ClientCommand {
             request_id,
             command,
-        })
-        .send()
-        .await
-        .context("submit local command to peer")?;
+        },
+    )
+    .await
+    .context("submit local command to peer")?;
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
@@ -1479,15 +1537,21 @@ async fn fetch_decisions_from_peer(
     node: &str,
     token: &str,
     sender: NodeId,
+    signing_key: &str,
     from: Slot,
 ) -> Result<DecisionBatch> {
-    let response = client
-        .get(format!("{}/decisions/{from}", node.trim_end_matches('/')))
-        .header("x-meerkat-cluster-token", token)
-        .header("x-meerkat-node-id", sender.to_string())
-        .send()
-        .await
-        .context("fetch decisions from peer")?;
+    let path = format!("/decisions/{from}");
+    let response = signed_empty_request(
+        client,
+        reqwest::Method::GET,
+        node,
+        &path,
+        token,
+        sender,
+        signing_key,
+    )
+    .await
+    .context("fetch decisions from peer")?;
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
@@ -1497,6 +1561,54 @@ async fn fetch_decisions_from_peer(
         .json::<DecisionBatch>()
         .await
         .context("decode decisions response")
+}
+
+async fn signed_json_request<T: Serialize>(
+    client: &Client,
+    method: reqwest::Method,
+    node: &str,
+    path: &str,
+    token: &str,
+    sender: NodeId,
+    signing_key: &str,
+    body: &T,
+) -> Result<reqwest::Response> {
+    let body = serde_json::to_vec(body).context("encode signed peer request")?;
+    let (timestamp, signature) =
+        peer_signature_headers(signing_key, method.as_str(), path, sender, &body)?;
+    client
+        .request(method, format!("{}{}", node.trim_end_matches('/'), path))
+        .header("x-meerkat-cluster-token", token)
+        .header("x-meerkat-node-id", sender.to_string())
+        .header("x-meerkat-timestamp-ms", timestamp)
+        .header("x-meerkat-signature", signature)
+        .header(CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .context("send signed peer request")
+}
+
+async fn signed_empty_request(
+    client: &Client,
+    method: reqwest::Method,
+    node: &str,
+    path: &str,
+    token: &str,
+    sender: NodeId,
+    signing_key: &str,
+) -> Result<reqwest::Response> {
+    let (timestamp, signature) =
+        peer_signature_headers(signing_key, method.as_str(), path, sender, &[])?;
+    client
+        .request(method, format!("{}{}", node.trim_end_matches('/'), path))
+        .header("x-meerkat-cluster-token", token)
+        .header("x-meerkat-node-id", sender.to_string())
+        .header("x-meerkat-timestamp-ms", timestamp)
+        .header("x-meerkat-signature", signature)
+        .send()
+        .await
+        .context("send signed peer request")
 }
 
 pub async fn submit_to_any(
@@ -1601,7 +1713,7 @@ async fn record(
     headers: HeaderMap,
     Json(request): Json<RecordRequest>,
 ) -> Result<Json<RecordReply<Command>>, AppError> {
-    ensure_cluster_peer(&state, &headers)?;
+    ensure_signed_cluster_peer(&state, &headers, "POST", "/record", &request)?;
     Ok(Json(state.record_local(request).await?))
 }
 
@@ -1623,7 +1735,7 @@ async fn command_local(
     headers: HeaderMap,
     Json(request): Json<ClientCommand>,
 ) -> Result<Json<ClientResponse>, AppError> {
-    ensure_cluster_peer(&state, &headers)?;
+    ensure_signed_cluster_peer(&state, &headers, "POST", "/command/local", &request)?;
     Ok(Json(
         state
             .propose_client_command(request.request_id, request.command)
@@ -1636,7 +1748,7 @@ async fn apply(
     headers: HeaderMap,
     Json(request): Json<ApplyRequest>,
 ) -> Result<Json<CommandResult>, AppError> {
-    ensure_cluster_peer(&state, &headers)?;
+    ensure_signed_cluster_peer(&state, &headers, "POST", "/apply", &request)?;
     Ok(Json(state.apply_local(request).await?))
 }
 
@@ -1645,7 +1757,7 @@ async fn decisions(
     headers: HeaderMap,
     Path(from): Path<Slot>,
 ) -> Result<Json<DecisionBatch>, AppError> {
-    ensure_cluster_peer(&state, &headers)?;
+    ensure_signed_cluster_peer_empty(&state, &headers, "GET", &format!("/decisions/{from}"))?;
     Ok(Json(state.decisions_since(from).await))
 }
 
@@ -1801,6 +1913,61 @@ fn ensure_cluster_peer(state: &AppState, headers: &HeaderMap) -> Result<NodeId> 
     Ok(node_id)
 }
 
+fn ensure_signed_cluster_peer<T: Serialize>(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+    body: &T,
+) -> Result<NodeId> {
+    let body = serde_json::to_vec(body).context("encode peer request for signature check")?;
+    ensure_signed_cluster_peer_bytes(state, headers, method, path, &body)
+}
+
+fn ensure_signed_cluster_peer_empty(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+) -> Result<NodeId> {
+    ensure_signed_cluster_peer_bytes(state, headers, method, path, &[])
+}
+
+fn ensure_signed_cluster_peer_bytes(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<NodeId> {
+    let node_id = ensure_cluster_peer(state, headers)?;
+    let config = state.config();
+    let key = config
+        .peer_signing_keys
+        .get(&node_id)
+        .ok_or_else(|| anyhow!("missing signing key for peer node id {node_id}"))?;
+    let timestamp = headers
+        .get("x-meerkat-timestamp-ms")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| anyhow!("missing peer request timestamp"))?
+        .parse::<u128>()
+        .context("parse peer request timestamp")?;
+    let now = current_time_millis()?;
+    if now.abs_diff(timestamp) > PEER_SIGNATURE_WINDOW.as_millis() {
+        bail!("peer request timestamp outside replay window");
+    }
+    let signature = headers
+        .get("x-meerkat-signature")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| anyhow!("missing peer request signature"))?;
+    let actual = decode_hex(signature)?;
+    let expected = sign_peer_request(key, method, path, node_id, timestamp, body)?;
+    if !constant_time_eq(&actual, &expected) {
+        bail!("invalid peer request signature");
+    }
+    Ok(node_id)
+}
+
 fn ensure_client_token(state: &AppState, headers: &HeaderMap) -> Result<()> {
     let config = state.config();
     ensure_token(
@@ -1830,6 +1997,80 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
+fn peer_signature_headers(
+    key: &str,
+    method: &str,
+    path: &str,
+    node_id: NodeId,
+    body: &[u8],
+) -> Result<(String, String)> {
+    let timestamp = current_time_millis()?;
+    let signature = sign_peer_request(key, method, path, node_id, timestamp, body)?;
+    Ok((timestamp.to_string(), encode_hex(&signature)))
+}
+
+fn sign_peer_request(
+    key: &str,
+    method: &str,
+    path: &str,
+    node_id: NodeId,
+    timestamp: u128,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    let mut mac =
+        HmacSha256::new_from_slice(key.as_bytes()).context("build peer request signer")?;
+    mac.update(method.as_bytes());
+    mac.update(b"\n");
+    mac.update(path.as_bytes());
+    mac.update(b"\n");
+    mac.update(node_id.to_string().as_bytes());
+    mac.update(b"\n");
+    mac.update(timestamp.to_string().as_bytes());
+    mac.update(b"\n");
+    mac.update(body);
+    Ok(mac.finalize().into_bytes().to_vec())
+}
+
+fn current_time_millis() -> Result<u128> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system time before Unix epoch")?
+        .as_millis())
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
+
+fn decode_hex(raw: &str) -> Result<Vec<u8>> {
+    if raw.len() % 2 != 0 {
+        bail!("hex signature has odd length");
+    }
+    raw.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let high = decode_hex_nibble(pair[0])?;
+            let low = decode_hex_nibble(pair[1])?;
+            Ok((high << 4) | low)
+        })
+        .collect()
+}
+
+fn decode_hex_nibble(raw: u8) -> Result<u8> {
+    match raw {
+        b'0'..=b'9' => Ok(raw - b'0'),
+        b'a'..=b'f' => Ok(raw - b'a' + 10),
+        b'A'..=b'F' => Ok(raw - b'A' + 10),
+        _ => bail!("invalid hex signature"),
+    }
+}
+
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
@@ -1855,6 +2096,12 @@ mod tests {
         }
     }
 
+    fn signing_keys(keys: &[(NodeId, &str)]) -> HashMap<NodeId, String> {
+        keys.iter()
+            .map(|(id, key)| (*id, (*key).to_string()))
+            .collect()
+    }
+
     fn two_peer_state() -> AppState {
         AppState::new(NodeConfig {
             id: 1,
@@ -1863,6 +2110,8 @@ mod tests {
             hedge_delay: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
+            node_signing_key: "node-1-key".into(),
+            peer_signing_keys: signing_keys(&[(2, "node-2-key")]),
             data_dir: None,
             cluster_config_path: None,
             peers: vec![
@@ -1888,6 +2137,27 @@ mod tests {
         headers
     }
 
+    fn signed_cluster_headers(
+        node_id: NodeId,
+        key: &str,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> HeaderMap {
+        let mut headers = cluster_headers(Some(node_id));
+        let timestamp = current_time_millis().unwrap();
+        let signature = sign_peer_request(key, method, path, node_id, timestamp, body).unwrap();
+        headers.insert(
+            "x-meerkat-timestamp-ms",
+            timestamp.to_string().parse().unwrap(),
+        );
+        headers.insert(
+            "x-meerkat-signature",
+            encode_hex(&signature).parse().unwrap(),
+        );
+        headers
+    }
+
     #[test]
     fn rejects_duplicate_peer_ids() {
         let result = AppState::new(NodeConfig {
@@ -1897,6 +2167,8 @@ mod tests {
             hedge_delay: Duration::ZERO,
             cluster_token: "test".into(),
             client_token: "client".into(),
+            node_signing_key: "node-1-key".into(),
+            peer_signing_keys: signing_keys(&[(2, "node-2-key")]),
             data_dir: None,
             cluster_config_path: None,
             peers: vec![
@@ -1932,6 +2204,54 @@ mod tests {
     }
 
     #[test]
+    fn signed_cluster_peer_accepts_valid_signature() {
+        let state = two_peer_state();
+        let request = ApplyRequest {
+            slot: 7,
+            command: Command::Get { key: "k".into() },
+        };
+        let body = serde_json::to_vec(&request).unwrap();
+        let headers = signed_cluster_headers(2, "node-2-key", "POST", "/apply", &body);
+
+        assert_eq!(
+            ensure_signed_cluster_peer(&state, &headers, "POST", "/apply", &request).unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn signed_cluster_peer_rejects_missing_bad_and_stale_signatures() {
+        let state = two_peer_state();
+        let request = ApplyRequest {
+            slot: 7,
+            command: Command::Get { key: "k".into() },
+        };
+        let body = serde_json::to_vec(&request).unwrap();
+
+        let mut missing = cluster_headers(Some(2));
+        missing.insert("x-meerkat-timestamp-ms", "1".parse().unwrap());
+        assert!(ensure_signed_cluster_peer(&state, &missing, "POST", "/apply", &request).is_err());
+
+        let mut bad = signed_cluster_headers(2, "wrong-key", "POST", "/apply", &body);
+        assert!(ensure_signed_cluster_peer(&state, &bad, "POST", "/apply", &request).is_err());
+
+        let stale_timestamp = current_time_millis()
+            .unwrap()
+            .saturating_sub(PEER_SIGNATURE_WINDOW.as_millis() + 1);
+        let stale_signature =
+            sign_peer_request("node-2-key", "POST", "/apply", 2, stale_timestamp, &body).unwrap();
+        bad.insert(
+            "x-meerkat-timestamp-ms",
+            stale_timestamp.to_string().parse().unwrap(),
+        );
+        bad.insert(
+            "x-meerkat-signature",
+            encode_hex(&stale_signature).parse().unwrap(),
+        );
+        assert!(ensure_signed_cluster_peer(&state, &bad, "POST", "/apply", &request).is_err());
+    }
+
+    #[test]
     fn rejects_empty_tokens() {
         let result = AppState::new(NodeConfig {
             id: 1,
@@ -1940,6 +2260,8 @@ mod tests {
             hedge_delay: Duration::ZERO,
             cluster_token: " ".into(),
             client_token: "client".into(),
+            node_signing_key: String::new(),
+            peer_signing_keys: HashMap::new(),
             data_dir: None,
             cluster_config_path: None,
             peers: vec![Peer {
@@ -2176,6 +2498,8 @@ mod tests {
             hedge_delay: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
+            node_signing_key: "node-1-key".into(),
+            peer_signing_keys: signing_keys(&[(2, "node-2-key")]),
             data_dir: None,
             cluster_config_path: Some(path.clone()),
             peers: vec![
@@ -2257,6 +2581,8 @@ mod tests {
             hedge_delay: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
+            node_signing_key: String::new(),
+            peer_signing_keys: HashMap::new(),
             data_dir: None,
             cluster_config_path: Some(path),
             peers: vec![Peer {
@@ -2308,6 +2634,8 @@ mod tests {
             hedge_delay: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
+            node_signing_key: "node-1-key".into(),
+            peer_signing_keys: signing_keys(&[(2, "node-2-key")]),
             data_dir: None,
             cluster_config_path: Some(path),
             peers: vec![
@@ -2549,6 +2877,8 @@ mod tests {
             hedge_delay: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
+            node_signing_key: "node-1-key".into(),
+            peer_signing_keys: signing_keys(&[(2, "node-2-key")]),
             data_dir: None,
             cluster_config_path: None,
             peers: vec![
@@ -2592,6 +2922,8 @@ mod tests {
             hedge_delay: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
+            node_signing_key: "node-2-key".into(),
+            peer_signing_keys: signing_keys(&[(1, "node-1-key")]),
             data_dir: None,
             cluster_config_path: None,
             peers: vec![
@@ -2629,6 +2961,8 @@ mod tests {
             hedge_delay: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
+            node_signing_key: "node-1-key".into(),
+            peer_signing_keys: signing_keys(&[(2, "node-2-key"), (3, "node-3-key")]),
             data_dir: None,
             cluster_config_path: None,
             peers: vec![
@@ -2677,6 +3011,8 @@ mod tests {
             hedge_delay: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
+            node_signing_key: "node-2-key".into(),
+            peer_signing_keys: signing_keys(&[(1, "node-1-key"), (3, "node-3-key")]),
             data_dir: None,
             cluster_config_path: None,
             peers: vec![

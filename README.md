@@ -38,6 +38,9 @@ Start three nodes manually:
 
 ```bash
 export MEERKAT_CLIENT_TOKEN=client-dev
+export NODE1_KEY=node-1-dev-key
+export NODE2_KEY=node-2-dev-key
+export NODE3_KEY=node-3-dev-key
 mkdir -p .data
 cat >.data/cluster.json <<'JSON'
 {
@@ -65,14 +68,17 @@ JSON
 
 target/debug/meerkat-node serve --id 1 --bind 127.0.0.1:7201 \
   --cluster-token cluster-dev --client-token "$MEERKAT_CLIENT_TOKEN" --data-dir .data/node1 \
+  --node-signing-key "$NODE1_KEY" --peer-signing-key "2=$NODE2_KEY" --peer-signing-key "3=$NODE3_KEY" \
   --cluster-config .data/cluster.json
 
 target/debug/meerkat-node serve --id 2 --bind 127.0.0.1:7202 \
   --cluster-token cluster-dev --client-token "$MEERKAT_CLIENT_TOKEN" --data-dir .data/node2 \
+  --node-signing-key "$NODE2_KEY" --peer-signing-key "1=$NODE1_KEY" --peer-signing-key "3=$NODE3_KEY" \
   --cluster-config .data/cluster.json
 
 target/debug/meerkat-node serve --id 3 --bind 127.0.0.1:7203 \
   --cluster-token cluster-dev --client-token "$MEERKAT_CLIENT_TOKEN" --data-dir .data/node3 \
+  --node-signing-key "$NODE3_KEY" --peer-signing-key "1=$NODE1_KEY" --peer-signing-key "2=$NODE2_KEY" \
   --cluster-config .data/cluster.json
 ```
 
@@ -94,10 +100,10 @@ target/debug/meerkat-node txn --node http://127.0.0.1:7201 lease-put:writer:node
 target/debug/meerkat-node stale-get --node http://127.0.0.1:7201 alpha
 ```
 
-`--cluster-token` authenticates peer-only recorder, apply, local-command, and decision catch-up RPCs. Peer-only RPCs also carry `x-meerkat-node-id` and are accepted only when the claimed node ID is a configured remote peer. `--client-token` authenticates client commands and stale reads. Keep the cluster and client tokens distinct.
+`--cluster-token` authenticates peer-only recorder, apply, local-command, and decision catch-up RPCs. Peer-only RPCs also carry `x-meerkat-node-id`, `x-meerkat-timestamp-ms`, and `x-meerkat-signature`; they are accepted only when the claimed node ID is a configured remote peer and the HMAC-SHA256 signature verifies within the replay window. `--client-token` authenticates client commands and stale reads. Keep the cluster and client tokens distinct.
 `--cluster-config` points at the shared static membership manifest. The manifest leader is used unless `--leader` is supplied as an override. The older repeated `--peer id=url` form is still supported for development, but it cannot be mixed with `--cluster-config`.
 Peer URLs must use HTTPS unless they are loopback HTTP URLs for local development.
-Token comparison is constant-time, and peer RPCs are bound to configured node IDs, but the token scheme is still a development mechanism rather than full production mTLS identity.
+Token comparison is constant-time, and peer RPCs are bound to configured node IDs plus per-node signing material, but the HTTP transport still needs production TLS/mTLS before internet-facing use.
 
 Manage future starts from a manifest:
 

@@ -25,6 +25,9 @@ trap cleanup EXIT
 cargo build -p meerkat-node
 CLUSTER_TOKEN="cluster-$(date +%s)-$$"
 CLIENT_TOKEN="client-$(date +%s)-$$"
+NODE1_KEY="node-1-key-$(date +%s)-$$"
+NODE2_KEY="node-2-key-$(date +%s)-$$"
+NODE3_KEY="node-3-key-$(date +%s)-$$"
 export MEERKAT_CLIENT_TOKEN="$CLIENT_TOKEN"
 CLUSTER_CONFIG="$LOG_DIR/cluster.json"
 
@@ -53,13 +56,13 @@ if grep -q '"id": 4' "$LOG_DIR/cluster-show.out"; then
   exit 1
 fi
 
-RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node1" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node1.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE1_KEY" --peer-signing-key "2=$NODE2_KEY" --peer-signing-key "3=$NODE3_KEY" --data-dir "$DATA_DIR/node1" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node1.log" 2>&1 &
 PID1="$!"
 PIDS="$PID1"
-RUST_LOG=warn "$BIN" serve --id 2 --bind 127.0.0.1:7202 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node2" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node2.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 2 --bind 127.0.0.1:7202 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE2_KEY" --peer-signing-key "1=$NODE1_KEY" --peer-signing-key "3=$NODE3_KEY" --data-dir "$DATA_DIR/node2" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node2.log" 2>&1 &
 PID2="$!"
 PIDS="$PIDS $PID2"
-RUST_LOG=warn "$BIN" serve --id 3 --bind 127.0.0.1:7203 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node3" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node3.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 3 --bind 127.0.0.1:7203 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE3_KEY" --peer-signing-key "1=$NODE1_KEY" --peer-signing-key "2=$NODE2_KEY" --data-dir "$DATA_DIR/node3" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node3.log" 2>&1 &
 PID3="$!"
 PIDS="$PIDS $PID3"
 
@@ -82,6 +85,10 @@ curl -fsS "http://127.0.0.1:7201/health" | tee "$LOG_DIR/health-reloaded-generat
 grep -q '"cluster_generation":6' "$LOG_DIR/health-reloaded-generation.out"
 if curl -fsS -H "x-meerkat-cluster-token: $CLUSTER_TOKEN" "http://127.0.0.1:7201/decisions/0" >"$LOG_DIR/decisions-without-node-id.out"; then
   echo "peer-only decisions RPC accepted a request without node identity" >&2
+  exit 1
+fi
+if curl -fsS -H "x-meerkat-cluster-token: $CLUSTER_TOKEN" -H "x-meerkat-node-id: 2" "http://127.0.0.1:7201/decisions/0" >"$LOG_DIR/decisions-without-signature.out"; then
+  echo "peer-only decisions RPC accepted an unsigned node identity claim" >&2
   exit 1
 fi
 
@@ -123,7 +130,7 @@ kill "$PID1"
 wait "$PID1" 2>/dev/null || true
 test -s "$DATA_DIR/node1/node-1-snapshot.json"
 rm -f "$DATA_DIR/node1/node-1-commands.jsonl"
-RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node1" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node1-restart.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE1_KEY" --peer-signing-key "2=$NODE2_KEY" --peer-signing-key "3=$NODE3_KEY" --data-dir "$DATA_DIR/node1" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node1-restart.log" 2>&1 &
 PID1="$!"
 PIDS="$PID1 $PID2 $PID3"
 for _ in $(seq 1 100); do
@@ -164,7 +171,7 @@ wait "$PID1" 2>/dev/null || true
 "$BIN" get --node http://127.0.0.1:7202 gamma | tee "$LOG_DIR/get-leaderless.out"
 grep -q '"leaderless"' "$LOG_DIR/get-leaderless.out"
 
-RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node1" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node1-second-restart.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE1_KEY" --peer-signing-key "2=$NODE2_KEY" --peer-signing-key "3=$NODE3_KEY" --data-dir "$DATA_DIR/node1" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node1-second-restart.log" 2>&1 &
 PID1="$!"
 PIDS="$PID1 $PID2 $PID3"
 for _ in $(seq 1 100); do

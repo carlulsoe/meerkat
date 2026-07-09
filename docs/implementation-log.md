@@ -34,6 +34,7 @@ Status:
   - [x] P6d: Admin runtime manifest reload with generation guard.
 - [ ] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
   - [x] P7a: Configured node identity binding for peer-only RPCs.
+  - [x] P7b: HMAC-signed peer RPCs with timestamp replay window.
 - [ ] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
 - [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
 
@@ -444,6 +445,35 @@ Proof:
 Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P7b: Signed Peer RPCs
+
+Scope:
+
+- Added local node signing keys and per-peer verifier keys outside the cluster manifest.
+- Required signing material whenever a node is configured with remote peers.
+- Signed peer-only recorder, local-command, apply, and decision catch-up RPCs with HMAC-SHA256 over method, path, node ID, timestamp, and JSON body bytes.
+- Verified `x-meerkat-timestamp-ms` and `x-meerkat-signature` on peer-only RPCs with a bounded replay window.
+- Rejected missing, bad, and stale signatures in focused unit coverage.
+- Extended the live test so token-only and unsigned node-ID peer RPCs are rejected while normal signed node traffic continues to pass.
+- Documented that signed peer RPCs are a production identity step, while TLS/mTLS transport remains open.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Accepted finding: `meerkat-node serve` required `--node-signing-key` at the Clap layer even for self-only local configurations. Fixed by defaulting the CLI value to empty and adding a parser regression test so `validate_node_config` owns the remote-peer requirement.
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:

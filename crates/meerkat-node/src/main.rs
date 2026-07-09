@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -38,6 +39,10 @@ enum Commands {
         cluster_token: String,
         #[arg(long, env = "MEERKAT_CLIENT_TOKEN")]
         client_token: String,
+        #[arg(long, env = "MEERKAT_NODE_SIGNING_KEY", default_value = "")]
+        node_signing_key: String,
+        #[arg(long = "peer-signing-key")]
+        peer_signing_keys: Vec<String>,
         #[arg(long)]
         data_dir: Option<PathBuf>,
         #[arg(long)]
@@ -171,6 +176,8 @@ async fn main() -> Result<()> {
             leader,
             cluster_token,
             client_token,
+            node_signing_key,
+            peer_signing_keys,
             data_dir,
             cluster_config,
             peers,
@@ -189,6 +196,7 @@ async fn main() -> Result<()> {
             if !cli_peers.is_empty() && !manifest_peers.is_empty() {
                 bail!("use either --cluster-config or --peer entries, not both");
             }
+            let peer_signing_keys = parse_peer_signing_keys(&peer_signing_keys)?;
             let peers = if manifest_peers.is_empty() {
                 cli_peers
             } else {
@@ -202,6 +210,8 @@ async fn main() -> Result<()> {
                     hedge_delay,
                     cluster_token,
                     client_token,
+                    node_signing_key,
+                    peer_signing_keys,
                     data_dir,
                     cluster_config_path,
                     peers,
@@ -458,6 +468,27 @@ fn placement_from_args(region: Option<String>, zone: Option<String>) -> Option<P
     }
 }
 
+fn parse_peer_signing_key(raw: &str) -> Result<(u64, String)> {
+    let (id, key) = raw
+        .split_once('=')
+        .ok_or_else(|| anyhow::anyhow!("peer signing keys must be formatted as id=key"))?;
+    let id = id
+        .parse()
+        .with_context(|| format!("parse peer signing key id in {raw}"))?;
+    Ok((id, key.to_string()))
+}
+
+fn parse_peer_signing_keys(raws: &[String]) -> Result<HashMap<u64, String>> {
+    let mut parsed = HashMap::with_capacity(raws.len());
+    for raw in raws {
+        let (id, key) = parse_peer_signing_key(raw)?;
+        if parsed.insert(id, key).is_some() {
+            bail!("duplicate peer signing key for node id {id}");
+        }
+    }
+    Ok(parsed)
+}
+
 fn required_token(token: Option<&str>) -> Result<&str> {
     token
         .ok_or_else(|| anyhow::anyhow!("client token required via --token or MEERKAT_CLIENT_TOKEN"))
@@ -558,6 +589,33 @@ fn print_response<T: std::fmt::Debug>(response: Result<T>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_allows_self_only_config_without_signing_key() {
+        let cli = Cli::try_parse_from([
+            "meerkat-node",
+            "serve",
+            "--id",
+            "1",
+            "--bind",
+            "127.0.0.1:7201",
+            "--cluster-token",
+            "cluster",
+            "--client-token",
+            "client",
+            "--peer",
+            "1=http://127.0.0.1:7201",
+        ])
+        .unwrap();
+
+        let Commands::Serve {
+            node_signing_key, ..
+        } = cli.command
+        else {
+            panic!("expected serve command");
+        };
+        assert!(node_signing_key.is_empty());
+    }
 
     #[test]
     fn parses_transaction_lease_put_operation() {
