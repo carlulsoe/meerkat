@@ -30,6 +30,7 @@ Status:
 - [ ] P6: Membership reconfiguration, bootstrap/join/remove flows, and placement hooks.
   - [x] P6a: Static cluster manifest bootstrap with placement metadata.
   - [x] P6b: Validated manifest join/remove/leader workflows with atomic persistence.
+  - [x] P6c: Manifest membership generations exposed at runtime.
 - [ ] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
 - [ ] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
 - [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
@@ -359,6 +360,32 @@ Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Accepted finding: filename-only manifest paths like `cluster.json` were installed and then reported failure because parent-directory sync tried to open an empty parent path. Fixed by treating an empty parent as `.` and adding coverage.
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P6c: Manifest Membership Generations
+
+Scope:
+
+- Added a manifest `generation` field with backwards-compatible defaulting for older manifests.
+- Advanced the generation exactly once for successful `cluster-join`, `cluster-remove`, and `cluster-set-leader` mutations.
+- Made manifest mutation helpers transactional so invalid joins/removes do not alter the in-memory manifest or generation before returning an error.
+- Carried the booted cluster generation into `NodeConfig` and exposed it through `/health`.
+- Extended the live test to verify the generated manifest reaches generation `4` and that node health reports the same boot generation.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:

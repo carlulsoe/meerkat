@@ -30,6 +30,7 @@ CLUSTER_CONFIG="$LOG_DIR/cluster.json"
 
 cat >"$CLUSTER_CONFIG" <<JSON
 {
+  "generation": 0,
   "leader": 1,
   "members": [
     {
@@ -45,6 +46,7 @@ JSON
 "$BIN" cluster-join --cluster-config "$CLUSTER_CONFIG" --id 4 --url http://127.0.0.1:7204 --region local --zone d >"$LOG_DIR/cluster-join-4.out"
 "$BIN" cluster-remove --cluster-config "$CLUSTER_CONFIG" --id 4 >"$LOG_DIR/cluster-remove-4.out"
 "$BIN" cluster-show --cluster-config "$CLUSTER_CONFIG" | tee "$LOG_DIR/cluster-show.out" >/dev/null
+grep -q '"generation": 4' "$LOG_DIR/cluster-show.out"
 grep -q '"id": 3' "$LOG_DIR/cluster-show.out"
 if grep -q '"id": 4' "$LOG_DIR/cluster-show.out"; then
   echo "removed member still present in cluster manifest" >&2
@@ -70,6 +72,8 @@ for port in 7201 7202 7203; do
   done
   curl -fsS "http://127.0.0.1:$port/health" >/dev/null
 done
+curl -fsS "http://127.0.0.1:7201/health" | tee "$LOG_DIR/health-generation.out" >/dev/null
+grep -q '"cluster_generation":4' "$LOG_DIR/health-generation.out"
 
 "$BIN" put --node http://127.0.0.1:7201 alpha one | tee "$LOG_DIR/put.out"
 "$BIN" get --node http://127.0.0.1:7202 alpha | tee "$LOG_DIR/get.out"

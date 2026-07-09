@@ -172,11 +172,12 @@ async fn main() -> Result<()> {
                 .iter()
                 .map(|peer| parse_peer(peer))
                 .collect::<Result<Vec<_>>>()?;
-            let (manifest_leader, manifest_peers) = if let Some(path) = cluster_config {
-                load_cluster_manifest(path, id)?
-            } else {
-                (None, Vec::new())
-            };
+            let (cluster_generation, manifest_leader, manifest_peers) =
+                if let Some(path) = cluster_config {
+                    load_cluster_manifest(path, id)?
+                } else {
+                    (0, None, Vec::new())
+                };
             if !cli_peers.is_empty() && !manifest_peers.is_empty() {
                 bail!("use either --cluster-config or --peer entries, not both");
             }
@@ -189,6 +190,7 @@ async fn main() -> Result<()> {
                 NodeConfig {
                     id,
                     leader: leader.or(manifest_leader),
+                    cluster_generation,
                     hedge_delay,
                     cluster_token,
                     client_token,

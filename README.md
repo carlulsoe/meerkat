@@ -41,6 +41,7 @@ export MEERKAT_CLIENT_TOKEN=client-dev
 mkdir -p .data
 cat >.data/cluster.json <<'JSON'
 {
+  "generation": 0,
   "leader": 1,
   "members": [
     {
@@ -108,7 +109,7 @@ target/debug/meerkat-node cluster-remove --cluster-config .data/cluster.json --i
 target/debug/meerkat-node cluster-set-leader --cluster-config .data/cluster.json --leader 2
 ```
 
-These commands atomically replace the manifest after validation. Running nodes do not hot-reload membership yet, and consensus-level membership epochs are still part of the remaining P6 work.
+These commands atomically replace the manifest after validation and increment its membership generation. Nodes expose the generation they booted from through `/health`. Running nodes do not hot-reload membership yet, and consensus-level membership epochs are still part of the remaining P6 work.
 
 Lease-guarded writes require the current replicated lease holder and epoch to match the supplied guard. A failed lease guard does not mutate the target key and fails the surrounding transaction when used through `txn`.
 

@@ -57,6 +57,8 @@ pub struct ClusterMember {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ClusterManifest {
+    #[serde(default)]
+    pub generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leader: Option<NodeId>,
     pub members: Vec<ClusterMember>,
@@ -66,6 +68,7 @@ pub struct ClusterManifest {
 pub struct NodeConfig {
     pub id: NodeId,
     pub leader: Option<NodeId>,
+    pub cluster_generation: u64,
     pub hedge_delay: Duration,
     pub cluster_token: String,
     pub client_token: String,
@@ -154,6 +157,7 @@ pub struct DecisionBatch {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Health {
     pub id: NodeId,
+    pub cluster_generation: u64,
     pub next_apply: Slot,
     pub next_propose: Slot,
 }
@@ -1195,10 +1199,10 @@ pub fn write_cluster_manifest(path: impl AsRef<FsPath>, manifest: &ClusterManife
 pub fn load_cluster_manifest(
     path: impl AsRef<FsPath>,
     local_id: NodeId,
-) -> Result<(Option<NodeId>, Vec<Peer>)> {
+) -> Result<(u64, Option<NodeId>, Vec<Peer>)> {
     let manifest = read_cluster_manifest(path)?;
     let peers = manifest.peers_for_node(local_id)?;
-    Ok((manifest.leader, peers))
+    Ok((manifest.generation, manifest.leader, peers))
 }
 
 impl ClusterManifest {
@@ -1244,8 +1248,12 @@ impl ClusterManifest {
             bail!("cluster member {} already exists", member.id);
         }
         member.url = member.url.trim_end_matches('/').to_string();
-        self.members.push(member);
-        self.validate_static()
+        let mut updated = self.clone();
+        updated.members.push(member);
+        updated.bump_generation()?;
+        updated.validate_static()?;
+        *self = updated;
+        Ok(())
     }
 
     pub fn remove_member(&mut self, id: NodeId, replacement_leader: Option<NodeId>) -> Result<()> {
@@ -1271,18 +1279,34 @@ impl ClusterManifest {
             }
         }
 
-        self.members.remove(index);
-        if self.leader == Some(id) {
-            self.leader = replacement_leader;
+        let mut updated = self.clone();
+        updated.members.remove(index);
+        if updated.leader == Some(id) {
+            updated.leader = replacement_leader;
         } else if let Some(replacement_leader) = replacement_leader {
-            self.leader = Some(replacement_leader);
+            updated.leader = Some(replacement_leader);
         }
-        self.validate_static()
+        updated.bump_generation()?;
+        updated.validate_static()?;
+        *self = updated;
+        Ok(())
     }
 
     pub fn set_leader(&mut self, leader: NodeId) -> Result<()> {
-        self.leader = Some(leader);
-        self.validate_static()
+        let mut updated = self.clone();
+        updated.leader = Some(leader);
+        updated.bump_generation()?;
+        updated.validate_static()?;
+        *self = updated;
+        Ok(())
+    }
+
+    fn bump_generation(&mut self) -> Result<()> {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("cluster manifest generation overflow"))?;
+        Ok(())
     }
 }
 
@@ -1477,6 +1501,7 @@ async fn health(State(state): State<AppState>) -> Json<Health> {
     let inner = state.inner.lock().await;
     Json(Health {
         id: state.config.id,
+        cluster_generation: state.config.cluster_generation,
         next_apply: inner.next_apply,
         next_propose: inner.next_propose,
     })
@@ -1717,6 +1742,7 @@ mod tests {
         let result = AppState::new(NodeConfig {
             id: 1,
             leader: Some(1),
+            cluster_generation: 0,
             hedge_delay: Duration::ZERO,
             cluster_token: "test".into(),
             client_token: "client".into(),
@@ -1741,6 +1767,7 @@ mod tests {
         let result = AppState::new(NodeConfig {
             id: 1,
             leader: Some(1),
+            cluster_generation: 0,
             hedge_delay: Duration::ZERO,
             cluster_token: " ".into(),
             client_token: "client".into(),
@@ -1778,8 +1805,9 @@ mod tests {
         )
         .unwrap();
 
-        let (leader, peers) = load_cluster_manifest(&path, 2).unwrap();
+        let (generation, leader, peers) = load_cluster_manifest(&path, 2).unwrap();
 
+        assert_eq!(generation, 0);
         assert_eq!(leader, Some(1));
         assert_eq!(
             peers,
@@ -1799,6 +1827,7 @@ mod tests {
     #[test]
     fn cluster_manifest_rejects_unknown_leader() {
         let manifest = ClusterManifest {
+            generation: 0,
             leader: Some(2),
             members: vec![ClusterMember {
                 id: 1,
@@ -1813,6 +1842,7 @@ mod tests {
     #[test]
     fn cluster_manifest_rejects_empty_placement_labels() {
         let manifest = ClusterManifest {
+            generation: 0,
             leader: Some(1),
             members: vec![ClusterMember {
                 id: 1,
@@ -1832,6 +1862,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cluster.json");
         let mut manifest = ClusterManifest {
+            generation: 0,
             leader: Some(1),
             members: vec![ClusterMember {
                 id: 1,
@@ -1850,6 +1881,7 @@ mod tests {
                 }),
             })
             .unwrap();
+        assert_eq!(manifest.generation, 1);
         write_cluster_manifest(&path, &manifest).unwrap();
 
         let mut restored = read_cluster_manifest(&path).unwrap();
@@ -1868,6 +1900,7 @@ mod tests {
         );
 
         restored.remove_member(2, None).unwrap();
+        assert_eq!(restored.generation, 2);
         assert_eq!(restored.members.len(), 1);
         assert_eq!(restored.leader, Some(1));
     }
@@ -1875,6 +1908,7 @@ mod tests {
     #[test]
     fn cluster_manifest_remove_current_leader_requires_replacement() {
         let mut manifest = ClusterManifest {
+            generation: 0,
             leader: Some(1),
             members: vec![
                 ClusterMember {
@@ -1891,7 +1925,10 @@ mod tests {
         };
 
         assert!(manifest.remove_member(1, None).is_err());
+        assert_eq!(manifest.generation, 0);
+        assert_eq!(manifest.members.len(), 2);
         manifest.remove_member(1, Some(2)).unwrap();
+        assert_eq!(manifest.generation, 1);
         assert_eq!(manifest.leader, Some(2));
         assert_eq!(
             manifest
@@ -1900,6 +1937,36 @@ mod tests {
                 .map(|member| member.id)
                 .collect::<Vec<_>>(),
             vec![2]
+        );
+    }
+
+    #[test]
+    fn cluster_manifest_failed_join_does_not_mutate_generation_or_members() {
+        let mut manifest = ClusterManifest {
+            generation: 7,
+            leader: Some(1),
+            members: vec![ClusterMember {
+                id: 1,
+                url: "http://127.0.0.1:7201".into(),
+                placement: None,
+            }],
+        };
+
+        assert!(manifest
+            .add_member(ClusterMember {
+                id: 2,
+                url: "http://not-loopback.invalid:7202".into(),
+                placement: None,
+            })
+            .is_err());
+        assert_eq!(manifest.generation, 7);
+        assert_eq!(
+            manifest
+                .members
+                .iter()
+                .map(|member| member.id)
+                .collect::<Vec<_>>(),
+            vec![1]
         );
     }
 
@@ -2121,6 +2188,7 @@ mod tests {
         let source = AppState::new(NodeConfig {
             id: 1,
             leader: Some(1),
+            cluster_generation: 11,
             hedge_delay: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
@@ -2162,6 +2230,7 @@ mod tests {
         let lagging = AppState::new(NodeConfig {
             id: 2,
             leader: Some(1),
+            cluster_generation: 11,
             hedge_delay: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
@@ -2197,6 +2266,7 @@ mod tests {
         let source = AppState::new(NodeConfig {
             id: 1,
             leader: Some(1),
+            cluster_generation: 12,
             hedge_delay: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
@@ -2243,6 +2313,7 @@ mod tests {
         let lagging = AppState::new(NodeConfig {
             id: 2,
             leader: Some(1),
+            cluster_generation: 12,
             hedge_delay: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
