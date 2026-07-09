@@ -14,6 +14,7 @@ Status:
 
 - [x] P0: Replace the MVP boundary with the production target and create this completion ledger.
 - [ ] P1: Production QuePaxa priorities and hedging scheduler.
+  - [x] P1a: Runtime OS-backed priorities and explicit client hedge-delay scheduling.
 - [ ] P2: Adaptive leader and hedging optimization.
 - [ ] P3: Durable replicated log catch-up, anti-entropy, pipelining, and automatic batching.
 - [ ] P4: Snapshots, compaction, log garbage collection, and recovery hardening.
@@ -41,6 +42,33 @@ Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Accepted finding: the first ledger draft reused `Milestone 1`, colliding with the existing MVP milestone history. Fixed by moving the production roadmap to the `P0`/`P1` series.
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P1a: Runtime Priorities And Client Hedge Schedule
+
+Scope:
+
+- Added `RandomPriorities`, an OS-random `PrioritySource`, to `quepaxa-core`.
+- Switched the default `meerkat-log` append path from deterministic priorities to `RandomPriorities`.
+- Replaced the network node's deterministic non-leader phase-0 priority function with OS-random priorities while keeping the highest priority reserved for the configured fast-path leader.
+- Added global CLI `--hedge-delay-ms` and changed client multi-node submissions to activate nodes in listed order with `delay * index`.
+- Documented the runtime/test priority distinction and hedge-delay behavior in the README.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo check`
+- `cargo test`
+- `scripts/live-test.sh`
+- `scripts/verify-formal.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:

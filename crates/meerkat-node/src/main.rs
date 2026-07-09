@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -15,6 +15,8 @@ struct Cli {
     token: Option<String>,
     #[arg(long, global = true)]
     request_id: Option<String>,
+    #[arg(long, default_value_t = 0, global = true)]
+    hedge_delay_ms: u64,
     #[command(subcommand)]
     command: Commands,
 }
@@ -98,6 +100,7 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let request_id = RequestId(cli.request_id.unwrap_or_else(generate_request_id));
+    let hedge_delay = Duration::from_millis(cli.hedge_delay_ms);
 
     match cli.command {
         Commands::Serve {
@@ -133,6 +136,7 @@ async fn main() -> Result<()> {
                     required_token(cli.token.as_deref())?,
                     request_id,
                     Command::Put { key, value },
+                    hedge_delay,
                 )
                 .await,
             );
@@ -157,6 +161,7 @@ async fn main() -> Result<()> {
                     required_token(cli.token.as_deref())?,
                     request_id,
                     Command::Batch { commands },
+                    hedge_delay,
                 )
                 .await,
             );
@@ -169,6 +174,7 @@ async fn main() -> Result<()> {
                     required_token(cli.token.as_deref())?,
                     request_id,
                     Command::Get { key },
+                    hedge_delay,
                 )
                 .await,
             );
@@ -190,6 +196,7 @@ async fn main() -> Result<()> {
                         expected,
                         value,
                     },
+                    hedge_delay,
                 )
                 .await,
             );
@@ -211,6 +218,7 @@ async fn main() -> Result<()> {
                         holder,
                         epoch,
                     },
+                    hedge_delay,
                 )
                 .await,
             );
@@ -232,6 +240,7 @@ async fn main() -> Result<()> {
                         holder,
                         epoch,
                     },
+                    hedge_delay,
                 )
                 .await,
             );

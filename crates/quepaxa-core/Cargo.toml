@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

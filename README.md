@@ -19,9 +19,10 @@ The implemented core follows the concrete QuePaxa shape from the paper:
 - proposers drive four logical phases per round, starting at step `4`.
 - a designated leader can decide on the phase-0 fast path when all quorum replies first saw the leader's maximum-priority proposal.
 - otherwise the proposer spreads and gathers the best observed proposal and decides in phase 2 when its working proposal equals the best prior-step aggregate.
+- runtime non-leader phase-0 priorities are drawn from OS randomness; deterministic priorities remain for tests and simulations.
 - the HTTP node fans recorder RPCs out concurrently and accepts the first valid quorum, so configured peer order does not put a slow earlier peer on the critical path.
 - client writes are wrapped in replicated request IDs; retrying or hedging the same request ID returns the original state-machine result without reapplying side effects.
-- clients can pass multiple `--node` values to hedge a write through several replicas. This is intentionally paired with request IDs so duplicate proposals are safe.
+- clients can pass multiple `--node` values to hedge a write through several replicas. `--hedge-delay-ms` staggers later nodes in the listed order; a delay of `0` keeps the current all-at-once behavior. This is intentionally paired with request IDs so duplicate proposals are safe.
 
 ## Run A Local Cluster
 

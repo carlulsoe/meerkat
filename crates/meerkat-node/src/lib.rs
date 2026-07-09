@@ -20,6 +20,7 @@ use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use quepaxa_core::{
     NodeId, Priority, Proposal, RecordReply, Recorder, Slot, Step, FIRST_ROUND_STEP,
 };
+use rand::{rngs::OsRng, RngCore};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -294,7 +295,6 @@ impl AppState {
         let mut replies = Vec::with_capacity(self.quorum());
         let mut seen_recorders = HashSet::with_capacity(self.quorum());
         let quorum = self.quorum();
-        let round = step / 4;
         let phase = step % 4;
         type RecordFuture =
             Pin<Box<dyn Future<Output = Result<(NodeId, RecordReply<Command>)>> + Send>>;
@@ -305,7 +305,7 @@ impl AppState {
             let mut peer_proposal = proposal.clone();
             if phase == 0 && (step > FIRST_ROUND_STEP || self.config.leader != Some(self.config.id))
             {
-                peer_proposal.priority = deterministic_priority(round, self.config.id, peer.id);
+                peer_proposal.priority = random_non_leader_priority();
             }
 
             let request = RecordRequest {
@@ -658,18 +658,25 @@ pub async fn submit_to_any(
     token: &str,
     request_id: RequestId,
     command: Command,
+    hedge_delay: Duration,
 ) -> Result<ClientResponse> {
     if nodes.is_empty() {
         bail!("at least one node URL is required");
     }
 
     let mut pending = FuturesUnordered::new();
-    for node in nodes {
+    for (index, node) in nodes.iter().enumerate() {
         let node = node.clone();
         let token = token.to_string();
         let request_id = request_id.clone();
         let command = command.clone();
-        pending.push(async move { submit(&node, &token, request_id, command).await });
+        let delay = scheduled_hedge_delay(hedge_delay, index);
+        pending.push(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            submit(&node, &token, request_id, command).await
+        });
     }
 
     let mut last_error = None;
@@ -818,17 +825,18 @@ fn unanimous_first_with_priority(
     }
 }
 
-fn deterministic_priority(round: u64, proposer: NodeId, recorder: NodeId) -> Priority {
-    let mut x = round
-        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        .wrapping_add(proposer.rotate_left(17))
-        .wrapping_add(recorder.rotate_left(31));
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^= x >> 31;
-    1 + (x % (HIGHEST_PRIORITY - 1))
+fn random_non_leader_priority() -> Priority {
+    loop {
+        let priority = OsRng.next_u64();
+        if priority > 0 && priority < HIGHEST_PRIORITY {
+            return priority;
+        }
+    }
+}
+
+fn scheduled_hedge_delay(base: Duration, index: usize) -> Duration {
+    let multiplier = u32::try_from(index).unwrap_or(u32::MAX);
+    base.saturating_mul(multiplier)
 }
 
 fn ensure_cluster_token(state: &AppState, headers: &HeaderMap) -> Result<()> {
@@ -913,6 +921,15 @@ mod tests {
         });
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn hedge_schedule_staggers_nodes_by_index() {
+        let base = Duration::from_millis(25);
+
+        assert_eq!(scheduled_hedge_delay(base, 0), Duration::ZERO);
+        assert_eq!(scheduled_hedge_delay(base, 1), base);
+        assert_eq!(scheduled_hedge_delay(base, 3), Duration::from_millis(75));
     }
 
     #[test]

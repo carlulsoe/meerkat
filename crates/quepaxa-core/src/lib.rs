@@ -1,6 +1,8 @@
 #[cfg(kani)]
 use kani_collections::{SmallMap as HashMap, SmallSet as HashSet};
 #[cfg(not(kani))]
+use rand::{rngs::OsRng, RngCore};
+#[cfg(not(kani))]
 use std::collections::{HashMap, HashSet};
 #[cfg(kani)]
 mod kani_collections {
@@ -215,6 +217,38 @@ impl<V: Clone + Eq> Recorder<V> {
 
 pub trait PrioritySource {
     fn priority(&mut self, round: u64, proposer: NodeId, recorder: NodeId) -> Priority;
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RandomPriorities;
+
+impl RandomPriorities {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(kani)]
+impl PrioritySource for RandomPriorities {
+    fn priority(&mut self, round: u64, proposer: NodeId, recorder: NodeId) -> Priority {
+        let priority = round
+            .wrapping_add(proposer.rotate_left(17))
+            .wrapping_add(recorder.rotate_left(31))
+            % (u64::MAX - 1);
+        priority + 1
+    }
+}
+
+#[cfg(not(kani))]
+impl PrioritySource for RandomPriorities {
+    fn priority(&mut self, _round: u64, _proposer: NodeId, _recorder: NodeId) -> Priority {
+        loop {
+            let priority = OsRng.next_u64();
+            if priority > 0 && priority < u64::MAX {
+                return priority;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

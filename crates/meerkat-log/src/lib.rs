@@ -1,5 +1,5 @@
 use quepaxa_core::{
-    Cluster, Decision, DeterministicPriorities, NodeId, ProposeError, ProposerConfig, Slot,
+    Cluster, Decision, NodeId, ProposeError, ProposerConfig, RandomPriorities, Slot,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30,7 +30,7 @@ impl<C: Clone + std::fmt::Debug + Eq> ReplicatedLog<C> {
     ) -> Result<Decision<LogEntry<C>>, ProposeError> {
         let slot = self.next_slot;
         let entry = LogEntry { command };
-        let mut priorities = DeterministicPriorities::new(u64::MAX);
+        let mut priorities = RandomPriorities::new();
         let decision = self.cluster.propose(
             slot,
             entry,
