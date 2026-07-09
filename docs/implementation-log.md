@@ -24,6 +24,7 @@ Status:
 - [ ] P4: Snapshots, compaction, log garbage collection, and recovery hardening.
   - [x] P4a: Durable node snapshots and command-log compaction after snapshot install.
   - [x] P4b: Checksummed durable snapshots and log frames with corruption detection.
+  - [x] P4c: Recorder-log garbage collection after snapshots.
 - [x] P5: Transactional KV, lease API hardening, and serializability tests.
   - [x] P5a: Atomic KV transactions with CAS-guarded rollback semantics.
   - [x] P5b: Lease inspection and lease-guarded KV writes with rollback semantics.
@@ -264,6 +265,32 @@ Review:
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Accepted finding: the first replay loop treated any final-line decode error as a torn write, so a complete final framed record with a checksum mismatch could be silently dropped. Fixed by ignoring only syntactically incomplete final JSON and adding command-log and record-log final corruption regressions.
 - Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P4c: Recorder Log Garbage Collection
+
+Scope:
+
+- Added recorder-log compaction after successful durable snapshots.
+- Dropped recorder records for slots below `next_apply`, where applied-slot reads are already served from applied command history.
+- Retained recorder records for pending and future slots so recorder state survives restart for undecided or in-progress slots.
+- Reused the durable record decoder and torn-final-record handling used by recovery.
+- Extended snapshot compaction coverage to prove applied recorder entries are removed, pending recorder entries remain on disk, and retained recorder state replays after restart.
+- Updated README and operations runbook text to describe command and recorder log compaction.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local` reported no accepted/actionable findings.
 
 Commit:
 

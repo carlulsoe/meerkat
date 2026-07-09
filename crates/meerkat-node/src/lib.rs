@@ -1147,7 +1147,8 @@ impl NodeState {
         sync_parent_dir(path)?;
 
         self.last_snapshot_next_apply = self.next_apply;
-        self.compact_command_log_after_snapshot()
+        self.compact_command_log_after_snapshot()?;
+        self.compact_record_log_after_snapshot()
     }
 
     fn compact_command_log_after_snapshot(&mut self) -> Result<()> {
@@ -1190,6 +1191,62 @@ impl NodeState {
             .copied()
             .collect();
         Ok(())
+    }
+
+    fn compact_record_log_after_snapshot(&mut self) -> Result<()> {
+        let Some(path) = &self.record_log_path else {
+            return Ok(());
+        };
+        if !path.exists() {
+            return Ok(());
+        }
+        let file =
+            fs::File::open(path).with_context(|| format!("open record log {}", path.display()))?;
+        let lines = BufReader::new(file)
+            .lines()
+            .collect::<std::io::Result<Vec<_>>>()
+            .with_context(|| format!("read record log {}", path.display()))?;
+        let mut retained = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry: RecordRequest = match decode_durable_record(line) {
+                Ok(entry) => entry,
+                Err(_) if index + 1 == lines.len() && is_torn_final_record(line) => break,
+                Err(error) => return Err(error).context("decode record log entry"),
+            };
+            if entry.slot >= self.next_apply {
+                retained.push(entry);
+            }
+        }
+
+        let temp_path = path.with_extension("jsonl.tmp");
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&temp_path)
+                .with_context(|| format!("open compacted record log {}", temp_path.display()))?;
+            for entry in retained {
+                let line =
+                    encode_durable_record(&entry).context("encode compacted record log entry")?;
+                writeln!(file, "{line}").with_context(|| {
+                    format!("write compacted record log {}", temp_path.display())
+                })?;
+            }
+            file.sync_all()
+                .with_context(|| format!("sync compacted record log {}", temp_path.display()))?;
+        }
+        fs::rename(&temp_path, path).with_context(|| {
+            format!(
+                "install compacted record log {} over {}",
+                temp_path.display(),
+                path.display()
+            )
+        })?;
+        sync_parent_dir(path)
     }
 
     fn persist_decision(&mut self, slot: Slot, command: &Command) -> Result<()> {
@@ -4815,6 +4872,42 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let path = tempdir.path();
         let mut state = load_node_state(1, Some(path)).unwrap();
+        let applied_record = RecordRequest {
+            slot: 0,
+            step: FIRST_ROUND_STEP,
+            proposal: Proposal::new(
+                HIGHEST_PRIORITY,
+                1,
+                Command::Put {
+                    key: "applied-record".into(),
+                    value: "drop".into(),
+                },
+            ),
+        };
+        let pending_record = RecordRequest {
+            slot: SNAPSHOT_INTERVAL,
+            step: FIRST_ROUND_STEP,
+            proposal: Proposal::new(
+                HIGHEST_PRIORITY,
+                1,
+                Command::Put {
+                    key: "pending-record".into(),
+                    value: "keep".into(),
+                },
+            ),
+        };
+        state.persist_record(&applied_record).unwrap();
+        state.recorder.record(
+            applied_record.slot,
+            applied_record.step,
+            applied_record.proposal.clone(),
+        );
+        state.persist_record(&pending_record).unwrap();
+        state.recorder.record(
+            pending_record.slot,
+            pending_record.step,
+            pending_record.proposal.clone(),
+        );
 
         for slot in 0..SNAPSHOT_INTERVAL {
             state
@@ -4830,14 +4923,19 @@ mod tests {
 
         let snapshot_path = path.join("node-1-snapshot.json");
         let command_log_path = path.join("node-1-commands.jsonl");
+        let record_log_path = path.join("node-1-records.jsonl");
 
         assert!(snapshot_path.exists());
         let snapshot_envelope: DurableEnvelope =
             serde_json::from_str(&fs::read_to_string(&snapshot_path).unwrap()).unwrap();
         assert_eq!(snapshot_envelope.version, DURABLE_FORMAT_VERSION);
         assert_eq!(fs::read_to_string(&command_log_path).unwrap(), "");
+        let record_log = fs::read_to_string(&record_log_path).unwrap();
+        assert_eq!(record_log.lines().count(), 1);
+        assert!(record_log.contains("pending-record"));
+        assert!(!record_log.contains("applied-record"));
 
-        let restored = load_node_state(1, Some(path)).unwrap();
+        let mut restored = load_node_state(1, Some(path)).unwrap();
 
         assert_eq!(restored.next_apply, SNAPSHOT_INTERVAL);
         assert_eq!(restored.kv.stale_value("k7"), Some("v7"));
@@ -4851,6 +4949,19 @@ mod tests {
                 value: "v7".into()
             })
         );
+        let reply = restored.recorder.record(
+            pending_record.slot,
+            FIRST_ROUND_STEP + 1,
+            Proposal::new(
+                1,
+                2,
+                Command::Put {
+                    key: "other".into(),
+                    value: "no".into(),
+                },
+            ),
+        );
+        assert_eq!(reply.aggregate_prior, Some(pending_record.proposal));
     }
 
     #[test]

@@ -56,7 +56,7 @@ Runtime reloads reject older manifest generations, reject new active remote memb
 
 ## Snapshots And Backups
 
-- Run `admin-snapshot --node <url> --cluster-token <token>` before maintenance that benefits from shorter replay.
+- Run `admin-snapshot --node <url> --cluster-token <token>` before maintenance that benefits from shorter replay and compacted command/recorder logs.
 - Use `backup-data --id <id> --data-dir <dir> --backup-dir <dir>` only while the source node is stopped or quiesced.
 - Use `restore-data --id <id> --data-dir <dir> --backup-dir <dir>` to restore into an empty data directory. Add `--force` only after confirming the target files can be replaced.
 - Start the restored node and run `cluster-doctor` before returning it to service.
