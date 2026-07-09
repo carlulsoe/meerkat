@@ -6,8 +6,9 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use meerkat_kv::{Command, LeaseGuard, RequestId, TxnCommand};
 use meerkat_node::{
-    fetch_health, load_cluster_manifest, parse_peer, read_cluster_manifest, read_stale, serve,
-    submit_to_any, write_cluster_manifest, ClusterMember, NodeConfig, Placement,
+    fetch_health, load_cluster_manifest, parse_peer, read_cluster_manifest, read_stale,
+    reload_cluster, serve, submit_to_any, write_cluster_manifest, ClusterMember, NodeConfig,
+    Placement,
 };
 
 #[derive(Debug, Parser)]
@@ -142,6 +143,12 @@ enum Commands {
         #[arg(long)]
         leader: u64,
     },
+    ClusterReload {
+        #[arg(long)]
+        node: String,
+        #[arg(long, env = "MEERKAT_CLUSTER_TOKEN")]
+        cluster_token: String,
+    },
 }
 
 #[tokio::main]
@@ -172,8 +179,9 @@ async fn main() -> Result<()> {
                 .iter()
                 .map(|peer| parse_peer(peer))
                 .collect::<Result<Vec<_>>>()?;
+            let cluster_config_path = cluster_config.clone();
             let (cluster_generation, manifest_leader, manifest_peers) =
-                if let Some(path) = cluster_config {
+                if let Some(path) = cluster_config.as_deref() {
                     load_cluster_manifest(path, id)?
                 } else {
                     (0, None, Vec::new())
@@ -195,6 +203,7 @@ async fn main() -> Result<()> {
                     cluster_token,
                     client_token,
                     data_dir,
+                    cluster_config_path,
                     peers,
                 },
                 bind,
@@ -429,6 +438,13 @@ async fn main() -> Result<()> {
             manifest.set_leader(leader)?;
             write_cluster_manifest(&cluster_config, &manifest)?;
             println!("{}", serde_json::to_string_pretty(&manifest)?);
+            Ok(())
+        }
+        Commands::ClusterReload {
+            node,
+            cluster_token,
+        } => {
+            println!("{:#?}", reload_cluster(&node, &cluster_token).await?);
             Ok(())
         }
     }

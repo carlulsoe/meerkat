@@ -73,12 +73,13 @@ pub struct NodeConfig {
     pub cluster_token: String,
     pub client_token: String,
     pub data_dir: Option<PathBuf>,
+    pub cluster_config_path: Option<PathBuf>,
     pub peers: Vec<Peer>,
 }
 
 #[derive(Clone)]
 pub struct AppState {
-    config: Arc<NodeConfig>,
+    config: Arc<StdMutex<NodeConfig>>,
     client: Client,
     inner: Arc<Mutex<NodeState>>,
     client_command_lock: Arc<Mutex<()>>,
@@ -163,6 +164,15 @@ pub struct Health {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReloadClusterResponse {
+    pub previous_generation: u64,
+    pub current_generation: u64,
+    pub reloaded: bool,
+    pub peer_count: usize,
+    pub leader: Option<NodeId>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct NodeSnapshot {
     next_apply: Slot,
     next_propose: Slot,
@@ -188,31 +198,12 @@ struct DurableEnvelopeRef<'a> {
 
 impl AppState {
     pub fn new(config: NodeConfig) -> Result<Self> {
-        if config.peers.is_empty() {
-            bail!("node needs at least one peer, including itself");
-        }
-        if !config.peers.iter().any(|peer| peer.id == config.id) {
-            bail!("peer list must include this node id {}", config.id);
-        }
-        let mut peer_ids = HashSet::with_capacity(config.peers.len());
-        for peer in &config.peers {
-            if !peer_ids.insert(peer.id) {
-                bail!("duplicate peer id {}", peer.id);
-            }
-            validate_peer_url(&peer.url)?;
-        }
-
-        if config.cluster_token == config.client_token {
-            bail!("cluster token and client token must be distinct");
-        }
-        if config.cluster_token.trim().is_empty() || config.client_token.trim().is_empty() {
-            bail!("cluster token and client token must be non-empty");
-        }
+        validate_node_config(&config)?;
         let node_state = load_node_state(config.id, config.data_dir.as_deref())?;
 
         Ok(Self {
             inner: Arc::new(Mutex::new(node_state)),
-            config: Arc::new(config),
+            config: Arc::new(StdMutex::new(config)),
             client_command_lock: Arc::new(Mutex::new(())),
             hedge_observations: Arc::new(StdMutex::new(HedgeObservations::default())),
             client: Client::builder()
@@ -230,16 +221,67 @@ impl AppState {
             .route("/command/local", post(command_local))
             .route("/apply", post(apply))
             .route("/decisions/{from}", get(decisions))
+            .route("/admin/reload-cluster", post(reload_cluster_handler))
             .route("/stale/{key}", get(stale_get))
             .layer(TraceLayer::new_for_http())
             .with_state(self)
     }
 
-    fn quorum(&self) -> usize {
-        (self.config.peers.len() / 2) + 1
+    fn config(&self) -> NodeConfig {
+        self.config
+            .lock()
+            .expect("node config lock poisoned")
+            .clone()
+    }
+
+    fn reload_cluster_manifest(&self) -> Result<ReloadClusterResponse> {
+        let current = self.config();
+        let path = current
+            .cluster_config_path
+            .clone()
+            .ok_or_else(|| anyhow!("node was not started with --cluster-config"))?;
+        let (generation, leader, peers) = load_cluster_manifest(&path, current.id)?;
+
+        let mut guard = self.config.lock().expect("node config lock poisoned");
+        if generation < guard.cluster_generation {
+            bail!(
+                "cluster manifest generation {generation} is older than loaded generation {}",
+                guard.cluster_generation
+            );
+        }
+        if generation == guard.cluster_generation {
+            return Ok(ReloadClusterResponse {
+                previous_generation: guard.cluster_generation,
+                current_generation: guard.cluster_generation,
+                reloaded: false,
+                peer_count: guard.peers.len(),
+                leader: guard.leader,
+            });
+        }
+        if sorted_peer_ids(&peers) != sorted_peer_ids(&guard.peers) {
+            bail!(
+                "runtime reload cannot change membership until joint reconfiguration is implemented"
+            );
+        }
+
+        let previous_generation = guard.cluster_generation;
+        let mut updated = guard.clone();
+        updated.cluster_generation = generation;
+        updated.leader = leader;
+        updated.peers = peers;
+        validate_node_config(&updated)?;
+        *guard = updated;
+        Ok(ReloadClusterResponse {
+            previous_generation,
+            current_generation: generation,
+            reloaded: true,
+            peer_count: guard.peers.len(),
+            leader: guard.leader,
+        })
     }
 
     async fn record_local(&self, request: RecordRequest) -> Result<RecordReply<Command>> {
+        let config = self.config();
         let mut state = self.inner.lock().await;
         if request.slot < state.next_apply {
             let command = state
@@ -249,9 +291,9 @@ impl AppState {
                 .ok_or_else(|| {
                     anyhow!("slot {} is already applied but unavailable", request.slot)
                 })?;
-            let proposal = Proposal::new(HIGHEST_PRIORITY, self.config.id, command);
+            let proposal = Proposal::new(HIGHEST_PRIORITY, config.id, command);
             return Ok(RecordReply {
-                recorder: self.config.id,
+                recorder: config.id,
                 step: request.step,
                 first_current: Some(proposal.clone()),
                 aggregate_prior: Some(proposal),
@@ -301,30 +343,22 @@ impl AppState {
         }
 
         let mut pending = FuturesUnordered::new();
+        let config = self.config();
+        let quorum = (config.peers.len() / 2) + 1;
 
-        let remote_peer_count = self
-            .config
+        let remote_peer_count = config
             .peers
             .iter()
-            .filter(|peer| peer.id != self.config.id)
+            .filter(|peer| peer.id != config.id)
             .count();
         if remote_peer_count == 0 {
             return Ok(());
         }
-        let required_successes = self
-            .quorum()
-            .saturating_sub(1)
-            .max(1)
-            .min(remote_peer_count);
+        let required_successes = quorum.saturating_sub(1).max(1).min(remote_peer_count);
 
-        for peer in self
-            .config
-            .peers
-            .iter()
-            .filter(|peer| peer.id != self.config.id)
-        {
+        for peer in config.peers.iter().filter(|peer| peer.id != config.id) {
             let client = self.client.clone();
-            let token = self.config.cluster_token.clone();
+            let token = config.cluster_token.clone();
             let peer = peer.clone();
             pending.push(async move {
                 fetch_decisions_from_peer(&client, &peer.url, &token, from)
@@ -408,18 +442,19 @@ impl AppState {
         request_id: RequestId,
         command: Command,
     ) -> Result<ClientResponse> {
-        let schedule = self.hedge_schedule();
+        let config = self.config();
+        let schedule = self.hedge_schedule(&config);
         let cancel_pending = Arc::new(AtomicBool::new(false));
         let mut pending = FuturesUnordered::new();
 
         for (index, peer) in schedule.into_iter().enumerate() {
-            let delay = scheduled_hedge_delay(self.config.hedge_delay, index);
+            let delay = scheduled_hedge_delay(config.hedge_delay, index);
             let cancel_pending = Arc::clone(&cancel_pending);
             let request_id = request_id.clone();
             let command = command.clone();
             let peer_id = peer.id;
 
-            if peer_id == self.config.id {
+            if peer_id == config.id {
                 let state = self.clone();
                 pending.push(tokio::spawn(async move {
                     let result = async {
@@ -439,7 +474,7 @@ impl AppState {
                 }));
             } else {
                 let client = self.client.clone();
-                let token = self.config.cluster_token.clone();
+                let token = config.cluster_token.clone();
                 pending.push(tokio::spawn(async move {
                     let result = async {
                         sleep_before_hedge(delay, &cancel_pending).await?;
@@ -479,11 +514,11 @@ impl AppState {
         Err(last_error.unwrap_or_else(|| anyhow!("no hedged proposer attempts completed")))
     }
 
-    fn hedge_schedule(&self) -> Vec<Peer> {
+    fn hedge_schedule(&self, config: &NodeConfig) -> Vec<Peer> {
         self.hedge_observations
             .lock()
             .expect("hedge observations lock poisoned")
-            .order_peers(&self.config.peers, self.config.leader, self.config.id)
+            .order_peers(&config.peers, config.leader, config.id)
     }
 
     fn record_hedge_success(&self, peer_id: NodeId, elapsed: Duration) {
@@ -509,7 +544,7 @@ impl AppState {
 
     async fn propose_slot(&self, slot: Slot, value: Command) -> Result<NetworkDecision> {
         let mut step = FIRST_ROUND_STEP;
-        let mut proposal = Proposal::new(HIGHEST_PRIORITY, self.config.id, value);
+        let mut proposal = Proposal::new(HIGHEST_PRIORITY, self.config().id, value);
 
         while step <= STEP_LIMIT {
             let phase = step % 4;
@@ -577,19 +612,19 @@ impl AppState {
         step: Step,
         proposal: &Proposal<Command>,
     ) -> Result<Vec<RecordReply<Command>>> {
-        let mut replies = Vec::with_capacity(self.quorum());
-        let mut seen_recorders = HashSet::with_capacity(self.quorum());
-        let quorum = self.quorum();
+        let config = self.config();
+        let quorum = (config.peers.len() / 2) + 1;
+        let mut replies = Vec::with_capacity(quorum);
+        let mut seen_recorders = HashSet::with_capacity(quorum);
         let phase = step % 4;
         type RecordFuture =
             Pin<Box<dyn Future<Output = Result<(NodeId, RecordReply<Command>)>> + Send>>;
         let mut pending = FuturesUnordered::<RecordFuture>::new();
         let mut errors = Vec::new();
 
-        for peer in &self.config.peers {
+        for peer in &config.peers {
             let mut peer_proposal = proposal.clone();
-            if phase == 0 && (step > FIRST_ROUND_STEP || self.config.leader != Some(self.config.id))
-            {
+            if phase == 0 && (step > FIRST_ROUND_STEP || config.leader != Some(config.id)) {
                 peer_proposal.priority = random_non_leader_priority();
             }
 
@@ -599,7 +634,7 @@ impl AppState {
                 proposal: peer_proposal,
             };
 
-            if peer.id == self.config.id {
+            if peer.id == config.id {
                 let state = self.clone();
                 let peer_id = peer.id;
                 pending.push(Box::pin(async move {
@@ -611,7 +646,7 @@ impl AppState {
                 }));
             } else {
                 let client = self.client.clone();
-                let token = self.config.cluster_token.clone();
+                let token = config.cluster_token.clone();
                 let url = peer.url.clone();
                 let peer_id = peer.id;
                 pending.push(Box::pin(async move {
@@ -673,17 +708,13 @@ impl AppState {
     async fn apply_and_broadcast(&self, slot: Slot, command: Command) -> Result<CommandResult> {
         let request = ApplyRequest { slot, command };
         let mut result = self.apply_local(request.clone()).await?;
+        let config = self.config();
 
-        for peer in self
-            .config
-            .peers
-            .iter()
-            .filter(|peer| peer.id != self.config.id)
-        {
+        for peer in config.peers.iter().filter(|peer| peer.id != config.id) {
             let _ = self
                 .client
                 .post(format!("{}/apply", peer.url))
-                .header("x-meerkat-cluster-token", &self.config.cluster_token)
+                .header("x-meerkat-cluster-token", &config.cluster_token)
                 .json(&request)
                 .send()
                 .await
@@ -1160,6 +1191,36 @@ pub fn parse_peer(raw: &str) -> Result<Peer> {
     })
 }
 
+fn validate_node_config(config: &NodeConfig) -> Result<()> {
+    if config.peers.is_empty() {
+        bail!("node needs at least one peer, including itself");
+    }
+    if !config.peers.iter().any(|peer| peer.id == config.id) {
+        bail!("peer list must include this node id {}", config.id);
+    }
+    let mut peer_ids = HashSet::with_capacity(config.peers.len());
+    for peer in &config.peers {
+        if !peer_ids.insert(peer.id) {
+            bail!("duplicate peer id {}", peer.id);
+        }
+        validate_peer_url(&peer.url)?;
+    }
+
+    if config.cluster_token == config.client_token {
+        bail!("cluster token and client token must be distinct");
+    }
+    if config.cluster_token.trim().is_empty() || config.client_token.trim().is_empty() {
+        bail!("cluster token and client token must be non-empty");
+    }
+    Ok(())
+}
+
+fn sorted_peer_ids(peers: &[Peer]) -> Vec<NodeId> {
+    let mut ids = peers.iter().map(|peer| peer.id).collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids
+}
+
 pub fn read_cluster_manifest(path: impl AsRef<FsPath>) -> Result<ClusterManifest> {
     let path = path.as_ref();
     let raw = fs::read_to_string(path)
@@ -1497,11 +1558,30 @@ pub async fn fetch_health(node: &str) -> Result<Health> {
         .context("decode health")
 }
 
+pub async fn reload_cluster(node: &str, token: &str) -> Result<ReloadClusterResponse> {
+    let client = Client::new();
+    client
+        .post(format!(
+            "{}/admin/reload-cluster",
+            node.trim_end_matches('/')
+        ))
+        .header("x-meerkat-cluster-token", token)
+        .send()
+        .await
+        .context("reload cluster")?
+        .error_for_status()
+        .context("reload cluster status")?
+        .json::<ReloadClusterResponse>()
+        .await
+        .context("decode reload cluster response")
+}
+
 async fn health(State(state): State<AppState>) -> Json<Health> {
+    let config = state.config();
     let inner = state.inner.lock().await;
     Json(Health {
-        id: state.config.id,
-        cluster_generation: state.config.cluster_generation,
+        id: config.id,
+        cluster_generation: config.cluster_generation,
         next_apply: inner.next_apply,
         next_propose: inner.next_propose,
     })
@@ -1558,6 +1638,14 @@ async fn decisions(
 ) -> Result<Json<DecisionBatch>, AppError> {
     ensure_cluster_token(&state, &headers)?;
     Ok(Json(state.decisions_since(from).await))
+}
+
+async fn reload_cluster_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ReloadClusterResponse>, AppError> {
+    ensure_cluster_token(&state, &headers)?;
+    Ok(Json(state.reload_cluster_manifest()?))
 }
 
 async fn stale_get(
@@ -1677,18 +1765,20 @@ fn push_peer_once(peers: &[Peer], id: NodeId, seen: &mut HashSet<NodeId>, ordere
 }
 
 fn ensure_cluster_token(state: &AppState, headers: &HeaderMap) -> Result<()> {
+    let config = state.config();
     ensure_token(
         headers,
         "x-meerkat-cluster-token",
-        state.config.cluster_token.as_str(),
+        config.cluster_token.as_str(),
     )
 }
 
 fn ensure_client_token(state: &AppState, headers: &HeaderMap) -> Result<()> {
+    let config = state.config();
     ensure_token(
         headers,
         "x-meerkat-client-token",
-        state.config.client_token.as_str(),
+        config.client_token.as_str(),
     )
 }
 
@@ -1747,6 +1837,7 @@ mod tests {
             cluster_token: "test".into(),
             client_token: "client".into(),
             data_dir: None,
+            cluster_config_path: None,
             peers: vec![
                 Peer {
                     id: 1,
@@ -1772,6 +1863,7 @@ mod tests {
             cluster_token: " ".into(),
             client_token: "client".into(),
             data_dir: None,
+            cluster_config_path: None,
             peers: vec![Peer {
                 id: 1,
                 url: "http://127.0.0.1:1".into(),
@@ -1973,6 +2065,193 @@ mod tests {
     #[test]
     fn sync_parent_dir_accepts_filename_only_paths() {
         sync_parent_dir(FsPath::new("cluster.json")).unwrap();
+    }
+
+    #[test]
+    fn reload_cluster_manifest_updates_runtime_config_to_newer_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cluster.json");
+        write_cluster_manifest(
+            &path,
+            &ClusterManifest {
+                generation: 1,
+                leader: Some(1),
+                members: vec![
+                    ClusterMember {
+                        id: 1,
+                        url: "http://127.0.0.1:7201".into(),
+                        placement: None,
+                    },
+                    ClusterMember {
+                        id: 2,
+                        url: "http://127.0.0.1:7202".into(),
+                        placement: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        let state = AppState::new(NodeConfig {
+            id: 1,
+            leader: Some(1),
+            cluster_generation: 1,
+            hedge_delay: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            data_dir: None,
+            cluster_config_path: Some(path.clone()),
+            peers: vec![
+                Peer {
+                    id: 1,
+                    url: "http://127.0.0.1:7201".into(),
+                },
+                Peer {
+                    id: 2,
+                    url: "http://127.0.0.1:7202".into(),
+                },
+            ],
+        })
+        .unwrap();
+        write_cluster_manifest(
+            &path,
+            &ClusterManifest {
+                generation: 2,
+                leader: Some(2),
+                members: vec![
+                    ClusterMember {
+                        id: 1,
+                        url: "http://127.0.0.1:7201".into(),
+                        placement: None,
+                    },
+                    ClusterMember {
+                        id: 2,
+                        url: "http://127.0.0.1:7204".into(),
+                        placement: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let response = state.reload_cluster_manifest().unwrap();
+        let config = state.config();
+
+        assert_eq!(
+            response,
+            ReloadClusterResponse {
+                previous_generation: 1,
+                current_generation: 2,
+                reloaded: true,
+                peer_count: 2,
+                leader: Some(2),
+            }
+        );
+        assert_eq!(config.cluster_generation, 2);
+        assert_eq!(config.leader, Some(2));
+        assert_eq!(
+            config.peers.iter().map(|peer| peer.id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(config.peers[1].url, "http://127.0.0.1:7204");
+    }
+
+    #[test]
+    fn reload_cluster_manifest_rejects_older_generation_without_mutating_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cluster.json");
+        write_cluster_manifest(
+            &path,
+            &ClusterManifest {
+                generation: 1,
+                leader: Some(1),
+                members: vec![ClusterMember {
+                    id: 1,
+                    url: "http://127.0.0.1:7201".into(),
+                    placement: None,
+                }],
+            },
+        )
+        .unwrap();
+        let state = AppState::new(NodeConfig {
+            id: 1,
+            leader: Some(1),
+            cluster_generation: 2,
+            hedge_delay: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            data_dir: None,
+            cluster_config_path: Some(path),
+            peers: vec![Peer {
+                id: 1,
+                url: "http://127.0.0.1:7201".into(),
+            }],
+        })
+        .unwrap();
+
+        assert!(state.reload_cluster_manifest().is_err());
+        let config = state.config();
+        assert_eq!(config.cluster_generation, 2);
+        assert_eq!(config.peers.len(), 1);
+    }
+
+    #[test]
+    fn reload_cluster_manifest_rejects_member_set_changes_without_joint_reconfiguration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cluster.json");
+        write_cluster_manifest(
+            &path,
+            &ClusterManifest {
+                generation: 2,
+                leader: Some(1),
+                members: vec![
+                    ClusterMember {
+                        id: 1,
+                        url: "http://127.0.0.1:7201".into(),
+                        placement: None,
+                    },
+                    ClusterMember {
+                        id: 2,
+                        url: "http://127.0.0.1:7202".into(),
+                        placement: None,
+                    },
+                    ClusterMember {
+                        id: 3,
+                        url: "http://127.0.0.1:7203".into(),
+                        placement: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        let state = AppState::new(NodeConfig {
+            id: 1,
+            leader: Some(1),
+            cluster_generation: 1,
+            hedge_delay: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            data_dir: None,
+            cluster_config_path: Some(path),
+            peers: vec![
+                Peer {
+                    id: 1,
+                    url: "http://127.0.0.1:7201".into(),
+                },
+                Peer {
+                    id: 2,
+                    url: "http://127.0.0.1:7202".into(),
+                },
+            ],
+        })
+        .unwrap();
+
+        assert!(state.reload_cluster_manifest().is_err());
+        let config = state.config();
+        assert_eq!(config.cluster_generation, 1);
+        assert_eq!(
+            config.peers.iter().map(|peer| peer.id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
     }
 
     #[test]
@@ -2193,6 +2472,7 @@ mod tests {
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             data_dir: None,
+            cluster_config_path: None,
             peers: vec![
                 Peer {
                     id: 1,
@@ -2235,6 +2515,7 @@ mod tests {
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             data_dir: None,
+            cluster_config_path: None,
             peers: vec![
                 Peer {
                     id: 1,
@@ -2271,6 +2552,7 @@ mod tests {
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             data_dir: None,
+            cluster_config_path: None,
             peers: vec![
                 Peer {
                     id: 1,
@@ -2318,6 +2600,7 @@ mod tests {
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             data_dir: None,
+            cluster_config_path: None,
             peers: vec![
                 Peer {
                     id: 1,

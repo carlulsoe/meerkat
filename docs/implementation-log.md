@@ -31,6 +31,7 @@ Status:
   - [x] P6a: Static cluster manifest bootstrap with placement metadata.
   - [x] P6b: Validated manifest join/remove/leader workflows with atomic persistence.
   - [x] P6c: Manifest membership generations exposed at runtime.
+  - [x] P6d: Admin runtime manifest reload with generation guard.
 - [ ] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
 - [ ] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
 - [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
@@ -386,6 +387,35 @@ Proof:
 Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P6d: Runtime Manifest Reload
+
+Scope:
+
+- Changed runtime node configuration to use cloned snapshots so peer and leader configuration can be replaced between operations without holding locks across async network calls.
+- Added peer-authenticated `/admin/reload-cluster` and CLI `cluster-reload` support.
+- Reloads read the node's boot manifest path, validate local membership, reject older generations, and no-op on the current generation.
+- Newer manifests update the node's active generation, leader, and peer endpoints in memory when the member ID set is unchanged.
+- Runtime reload rejects member-set changes until joint reconfiguration / membership epochs are implemented, preventing disjoint old/new consensus quorums.
+- Extended unit coverage for successful reload and stale-generation rejection.
+- Extended the live test to mutate the running manifest, reload node `1`, and verify `/health` reports the newer active generation.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Accepted finding: unrestricted runtime member-set replacement could create disjoint old/new quorums before joint reconfiguration exists. Fixed by rejecting member ID changes during reload and adding coverage.
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:

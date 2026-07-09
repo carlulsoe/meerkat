@@ -74,6 +74,12 @@ for port in 7201 7202 7203; do
 done
 curl -fsS "http://127.0.0.1:7201/health" | tee "$LOG_DIR/health-generation.out" >/dev/null
 grep -q '"cluster_generation":4' "$LOG_DIR/health-generation.out"
+"$BIN" cluster-join --cluster-config "$CLUSTER_CONFIG" --id 4 --url http://127.0.0.1:7204 --region local --zone d >"$LOG_DIR/cluster-live-join-4.out"
+"$BIN" cluster-remove --cluster-config "$CLUSTER_CONFIG" --id 4 >"$LOG_DIR/cluster-live-remove-4.out"
+"$BIN" cluster-reload --node http://127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" | tee "$LOG_DIR/cluster-reload.out"
+grep -q 'current_generation: 6' "$LOG_DIR/cluster-reload.out"
+curl -fsS "http://127.0.0.1:7201/health" | tee "$LOG_DIR/health-reloaded-generation.out" >/dev/null
+grep -q '"cluster_generation":6' "$LOG_DIR/health-reloaded-generation.out"
 
 "$BIN" put --node http://127.0.0.1:7201 alpha one | tee "$LOG_DIR/put.out"
 "$BIN" get --node http://127.0.0.1:7202 alpha | tee "$LOG_DIR/get.out"
