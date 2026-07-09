@@ -19,6 +19,7 @@ Status:
 - [ ] P2: Adaptive leader and hedging optimization.
   - [x] P2a: In-memory adaptive server-side hedge ordering from observed proposer outcomes.
 - [ ] P3: Durable replicated log catch-up, anti-entropy, pipelining, and automatic batching.
+  - [x] P3a: Peer-only decided-log catch-up batches and on-proposal catch-up.
 - [ ] P4: Snapshots, compaction, log garbage collection, and recovery hardening.
 - [ ] P5: Transactional KV, lease API hardening, and serializability tests.
 - [ ] P6: Membership reconfiguration, bootstrap/join/remove flows, and placement hooks.
@@ -124,6 +125,36 @@ Proof:
 Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P3a: Peer Decision Catch-Up
+
+Scope:
+
+- Added peer-only `/decisions/{from}` batches that return applied and pending learned decisions from a node's local durable log state.
+- Added best-effort peer catch-up before local proposal so restarted or lagging nodes can drain missed decisions before choosing a new slot.
+- Changed conflicting learned decisions for the same slot from a placeholder state-machine result into an explicit error.
+- Extended the live test so node 1 misses a leaderless write, restarts, pulls the missed decision through catch-up, and then serves the caught-up value.
+- Added regression coverage for catch-up gaps larger than one decision batch.
+- Added regression coverage proving catch-up does not wait for a non-quorum slow peer before proposal.
+- Documented the decision catch-up endpoint and authentication boundary in the README.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Accepted finding: catch-up originally fetched only one bounded batch, so a node lagging by more than the batch size plus proposal-attempt limit could reject valid writes before reaching a free slot. Fixed by draining catch-up batches until `next_apply` stops advancing and adding a multi-batch regression test.
+- Accepted finding: catch-up waited for every remote peer even though peer errors were ignored, putting a slow or down non-quorum peer on the write critical path. Fixed by stopping each catch-up batch after enough successful remote responses for the local quorum context and adding a slow-peer regression test.
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:

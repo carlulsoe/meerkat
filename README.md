@@ -23,6 +23,7 @@ The implemented core follows the concrete QuePaxa shape from the paper:
 - the HTTP node fans recorder RPCs out concurrently and accepts the first valid quorum, so configured peer order does not put a slow earlier peer on the critical path.
 - client writes are wrapped in replicated request IDs; retrying or hedging the same request ID returns the original state-machine result without reapplying side effects.
 - client and server-side hedging use a 25ms delayed-activation schedule by default. `--hedge-delay-ms` changes the delay, and `--hedge-delay-ms 0` activates all hedges at once. A node that receives `/command` starts from leader, local, then configured-peer order through a peer-only `/command/local` endpoint, then adapts later schedules from observed proposer latency and failures. This is intentionally paired with request IDs so duplicate proposals are safe.
+- nodes expose peer-only decided-log batches through `/decisions/{from}` and perform best-effort catch-up from peers before proposing, allowing a restarted node to pull missed applied or pending decisions.
 
 ## Run A Local Cluster
 
@@ -64,7 +65,7 @@ target/debug/meerkat-node lease-acquire --node http://127.0.0.1:7202 writer node
 target/debug/meerkat-node stale-get --node http://127.0.0.1:7201 alpha
 ```
 
-`--cluster-token` authenticates peer-only recorder and apply RPCs. `--client-token` authenticates client commands and stale reads. Keep them distinct.
+`--cluster-token` authenticates peer-only recorder, apply, local-command, and decision catch-up RPCs. `--client-token` authenticates client commands and stale reads. Keep them distinct.
 Peer URLs must use HTTPS unless they are loopback HTTP URLs for local development.
 Token comparison is constant-time, but the token scheme is still a development mechanism rather than full production identity.
 

@@ -29,6 +29,8 @@ use tower_http::trace::TraceLayer;
 
 const HIGHEST_PRIORITY: Priority = u64::MAX;
 const STEP_LIMIT: Step = 4 * 256;
+const DECISION_BATCH_LIMIT: usize = 256;
+const CATCH_UP_BATCH_LIMIT: usize = 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Peer {
@@ -117,6 +119,13 @@ pub struct ApplyRequest {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DecisionBatch {
+    pub from: Slot,
+    pub next_apply: Slot,
+    pub decisions: Vec<ApplyRequest>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Health {
     pub id: NodeId,
     pub next_apply: Slot,
@@ -166,6 +175,7 @@ impl AppState {
             .route("/command", post(command))
             .route("/command/local", post(command_local))
             .route("/apply", post(apply))
+            .route("/decisions/{from}", get(decisions))
             .route("/stale/{key}", get(stale_get))
             .layer(TraceLayer::new_for_http())
             .with_state(self)
@@ -204,11 +214,111 @@ impl AppState {
         state.apply_decision(request.slot, request.command)
     }
 
+    async fn decisions_since(&self, from: Slot) -> DecisionBatch {
+        let state = self.inner.lock().await;
+        state.decisions_since(from, DECISION_BATCH_LIMIT)
+    }
+
+    async fn catch_up_from_peers(&self) -> Result<()> {
+        for _ in 0..CATCH_UP_BATCH_LIMIT {
+            let before = self.next_apply().await;
+            self.catch_up_batch(before).await?;
+            let after = self.next_apply().await;
+            if after == before {
+                return Ok(());
+            }
+        }
+
+        bail!("catch-up exceeded {CATCH_UP_BATCH_LIMIT} batches");
+    }
+
+    async fn next_apply(&self) -> Slot {
+        let state = self.inner.lock().await;
+        state.next_apply
+    }
+
+    async fn catch_up_batch(&self, from: Slot) -> Result<()> {
+        let current = {
+            let state = self.inner.lock().await;
+            state.next_apply
+        };
+        if from < current {
+            return Ok(());
+        }
+
+        let mut pending = FuturesUnordered::new();
+
+        let remote_peer_count = self
+            .config
+            .peers
+            .iter()
+            .filter(|peer| peer.id != self.config.id)
+            .count();
+        if remote_peer_count == 0 {
+            return Ok(());
+        }
+        let required_successes = self
+            .quorum()
+            .saturating_sub(1)
+            .max(1)
+            .min(remote_peer_count);
+
+        for peer in self
+            .config
+            .peers
+            .iter()
+            .filter(|peer| peer.id != self.config.id)
+        {
+            let client = self.client.clone();
+            let token = self.config.cluster_token.clone();
+            let peer = peer.clone();
+            pending.push(async move {
+                fetch_decisions_from_peer(&client, &peer.url, &token, from)
+                    .await
+                    .map(|batch| (peer.id, batch))
+            });
+        }
+
+        let mut merged = BTreeMap::new();
+        let mut successful_responses = 0;
+        while let Some(result) = pending.next().await {
+            let (_peer_id, batch) = match result {
+                Ok(batch) => {
+                    successful_responses += 1;
+                    batch
+                }
+                Err(_) => continue,
+            };
+            for decision in batch.decisions {
+                if let Some(existing) = merged.insert(decision.slot, decision.command.clone()) {
+                    if existing != decision.command {
+                        bail!("conflicting catch-up decision for slot {}", decision.slot);
+                    }
+                }
+            }
+            if successful_responses >= required_successes {
+                break;
+            }
+        }
+
+        if merged.is_empty() {
+            return Ok(());
+        }
+
+        let mut state = self.inner.lock().await;
+        for (slot, command) in merged {
+            state.apply_decision(slot, command)?;
+        }
+
+        Ok(())
+    }
+
     async fn propose_client_command(
         &self,
         request_id: RequestId,
         command: Command,
     ) -> Result<ClientResponse> {
+        self.catch_up_from_peers().await?;
         let _command_guard = self.client_command_lock.lock().await;
         let mut attempts = 0;
         let command = Command::Request {
@@ -549,6 +659,42 @@ impl AppState {
 }
 
 impl NodeState {
+    fn decisions_since(&self, from: Slot, limit: usize) -> DecisionBatch {
+        let mut decisions = BTreeMap::new();
+        for (slot, command) in self.applied_commands.range(from..) {
+            decisions.insert(
+                *slot,
+                ApplyRequest {
+                    slot: *slot,
+                    command: command.clone(),
+                },
+            );
+            if decisions.len() >= limit {
+                break;
+            }
+        }
+        if decisions.len() < limit {
+            for (slot, command) in self.decided.range(from..) {
+                decisions.insert(
+                    *slot,
+                    ApplyRequest {
+                        slot: *slot,
+                        command: command.clone(),
+                    },
+                );
+                if decisions.len() >= limit {
+                    break;
+                }
+            }
+        }
+
+        DecisionBatch {
+            from,
+            next_apply: self.next_apply,
+            decisions: decisions.into_values().collect(),
+        }
+    }
+
     fn apply_decision(&mut self, slot: Slot, command: Command) -> Result<CommandResult> {
         if let Some(result) = self.applied_results.get(&slot) {
             return Ok(result.clone());
@@ -556,10 +702,7 @@ impl NodeState {
 
         if let Some(existing) = self.decided.get(&slot) {
             if existing != &command {
-                return Ok(CommandResult::CompareAndSwap {
-                    previous: None,
-                    applied: false,
-                });
+                bail!("conflicting decision for slot {slot}");
             }
         }
 
@@ -864,6 +1007,29 @@ async fn submit_local_command_to_peer(
         .context("decode local command response")
 }
 
+async fn fetch_decisions_from_peer(
+    client: &Client,
+    node: &str,
+    token: &str,
+    from: Slot,
+) -> Result<DecisionBatch> {
+    let response = client
+        .get(format!("{}/decisions/{from}", node.trim_end_matches('/')))
+        .header("x-meerkat-cluster-token", token)
+        .send()
+        .await
+        .context("fetch decisions from peer")?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        bail!("decisions status {status}: {body}");
+    }
+    response
+        .json::<DecisionBatch>()
+        .await
+        .context("decode decisions response")
+}
+
 pub async fn submit_to_any(
     nodes: &[String],
     token: &str,
@@ -983,6 +1149,15 @@ async fn apply(
 ) -> Result<Json<CommandResult>, AppError> {
     ensure_cluster_token(&state, &headers)?;
     Ok(Json(state.apply_local(request).await?))
+}
+
+async fn decisions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(from): Path<Slot>,
+) -> Result<Json<DecisionBatch>, AppError> {
+    ensure_cluster_token(&state, &headers)?;
+    Ok(Json(state.decisions_since(from).await))
 }
 
 async fn stale_get(
@@ -1367,6 +1542,249 @@ mod tests {
 
         assert_eq!(requested, CommandResult::Value(None));
         assert_eq!(state.kv.stale_value("a"), Some("future"));
+    }
+
+    #[test]
+    fn decisions_since_exports_applied_and_pending_decisions() {
+        let mut state = NodeState {
+            recorder: Recorder::new(1),
+            kv: KvState::default(),
+            decided: BTreeMap::new(),
+            applied_commands: BTreeMap::new(),
+            applied_results: BTreeMap::new(),
+            command_log_path: None,
+            record_log_path: None,
+            persisted_slots: HashSet::new(),
+            next_apply: 0,
+            next_propose: 0,
+        };
+        let applied = Command::Put {
+            key: "applied".into(),
+            value: "yes".into(),
+        };
+        let pending = Command::Put {
+            key: "pending".into(),
+            value: "yes".into(),
+        };
+
+        state.apply_decision(0, applied.clone()).unwrap();
+        state.apply_decision(2, pending.clone()).unwrap();
+
+        let batch = state.decisions_since(0, 10);
+
+        assert_eq!(batch.from, 0);
+        assert_eq!(batch.next_apply, 1);
+        assert_eq!(
+            batch.decisions,
+            vec![
+                ApplyRequest {
+                    slot: 0,
+                    command: applied
+                },
+                ApplyRequest {
+                    slot: 2,
+                    command: pending
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn catch_up_from_peers_drains_multiple_batches() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source_url = format!("http://{}", listener.local_addr().unwrap());
+        let peer_url = "http://127.0.0.1:1".to_string();
+        let source = AppState::new(NodeConfig {
+            id: 1,
+            leader: Some(1),
+            hedge_delay: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            data_dir: None,
+            peers: vec![
+                Peer {
+                    id: 1,
+                    url: source_url.clone(),
+                },
+                Peer {
+                    id: 2,
+                    url: peer_url.clone(),
+                },
+            ],
+        })
+        .unwrap();
+        {
+            let mut state = source.inner.lock().await;
+            for slot in 0..(DECISION_BATCH_LIMIT + 64) {
+                state
+                    .apply_decision(
+                        slot as Slot,
+                        Command::Put {
+                            key: format!("k{slot}"),
+                            value: format!("v{slot}"),
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+
+        let server = {
+            let source = source.clone();
+            tokio::spawn(async move {
+                axum::serve(listener, source.router()).await.unwrap();
+            })
+        };
+
+        let lagging = AppState::new(NodeConfig {
+            id: 2,
+            leader: Some(1),
+            hedge_delay: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            data_dir: None,
+            peers: vec![
+                Peer {
+                    id: 1,
+                    url: source_url,
+                },
+                Peer {
+                    id: 2,
+                    url: peer_url,
+                },
+            ],
+        })
+        .unwrap();
+
+        lagging.catch_up_from_peers().await.unwrap();
+
+        let state = lagging.inner.lock().await;
+        assert_eq!(state.next_apply, (DECISION_BATCH_LIMIT + 64) as Slot);
+        assert_eq!(state.kv.stale_value("k319"), Some("v319"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn catch_up_from_peers_does_not_wait_for_non_quorum_slow_peer() {
+        let source_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source_url = format!("http://{}", source_listener.local_addr().unwrap());
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_url = format!("http://{}", slow_listener.local_addr().unwrap());
+        let peer_url = "http://127.0.0.1:1".to_string();
+        let source = AppState::new(NodeConfig {
+            id: 1,
+            leader: Some(1),
+            hedge_delay: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            data_dir: None,
+            peers: vec![
+                Peer {
+                    id: 1,
+                    url: source_url.clone(),
+                },
+                Peer {
+                    id: 2,
+                    url: peer_url.clone(),
+                },
+                Peer {
+                    id: 3,
+                    url: slow_url.clone(),
+                },
+            ],
+        })
+        .unwrap();
+        {
+            let mut state = source.inner.lock().await;
+            state
+                .apply_decision(
+                    0,
+                    Command::Put {
+                        key: "caught".into(),
+                        value: "up".into(),
+                    },
+                )
+                .unwrap();
+        }
+
+        let source_server = {
+            let source = source.clone();
+            tokio::spawn(async move {
+                axum::serve(source_listener, source.router()).await.unwrap();
+            })
+        };
+        let slow_server = tokio::spawn(async move {
+            let _ = slow_listener.accept().await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let lagging = AppState::new(NodeConfig {
+            id: 2,
+            leader: Some(1),
+            hedge_delay: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            data_dir: None,
+            peers: vec![
+                Peer {
+                    id: 1,
+                    url: source_url,
+                },
+                Peer {
+                    id: 2,
+                    url: peer_url,
+                },
+                Peer {
+                    id: 3,
+                    url: slow_url,
+                },
+            ],
+        })
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), lagging.catch_up_from_peers())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let state = lagging.inner.lock().await;
+        assert_eq!(state.next_apply, 1);
+        assert_eq!(state.kv.stale_value("caught"), Some("up"));
+        source_server.abort();
+        slow_server.abort();
+    }
+
+    #[test]
+    fn apply_decision_rejects_conflicting_decisions() {
+        let mut state = NodeState {
+            recorder: Recorder::new(1),
+            kv: KvState::default(),
+            decided: BTreeMap::new(),
+            applied_commands: BTreeMap::new(),
+            applied_results: BTreeMap::new(),
+            command_log_path: None,
+            record_log_path: None,
+            persisted_slots: HashSet::new(),
+            next_apply: 0,
+            next_propose: 0,
+        };
+
+        state
+            .apply_decision(
+                1,
+                Command::Put {
+                    key: "a".into(),
+                    value: "one".into(),
+                },
+            )
+            .unwrap();
+        let result = state.apply_decision(
+            1,
+            Command::Put {
+                key: "a".into(),
+                value: "two".into(),
+            },
+        );
+
+        assert!(result.is_err());
     }
 
     #[test]

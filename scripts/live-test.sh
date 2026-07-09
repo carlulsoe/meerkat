@@ -114,6 +114,9 @@ for _ in $(seq 1 100); do
   fi
   sleep 0.05
 done
+"$BIN" get --node http://127.0.0.1:7201 gamma | tee "$LOG_DIR/get-caught-up.out"
+grep -q '"leaderless"' "$LOG_DIR/get-caught-up.out"
+test "$("$BIN" stale-get --node http://127.0.0.1:7201 gamma)" = 'Some("leaderless")'
 
 kill "$PID2"
 wait "$PID2" 2>/dev/null || true
