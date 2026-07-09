@@ -21,6 +21,7 @@ Status:
 - [ ] P3: Durable replicated log catch-up, anti-entropy, pipelining, and automatic batching.
   - [x] P3a: Peer-only decided-log catch-up batches and on-proposal catch-up.
   - [x] P3b: Background anti-entropy catch-up loop.
+  - [x] P3c: Bounded automatic client-command batching.
 - [ ] P4: Snapshots, compaction, log garbage collection, and recovery hardening.
   - [x] P4a: Durable node snapshots and command-log compaction after snapshot install.
   - [x] P4b: Checksummed durable snapshots and log frames with corruption detection.
@@ -206,6 +207,35 @@ Proof:
 Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P3c: Bounded Automatic Client-Command Batching
+
+Scope:
+
+- Added an in-process proposer batch queue for local client commands.
+- Coalesced concurrent commands for a bounded window into one replicated `Command::Batch` slot, capped at 16 commands per batch.
+- Split drained batches before their worst-case serialized peer `/record` or `/apply` body would exceed the configured peer request limit.
+- Preserved the existing caller-facing `ClientResponse` shape by returning each caller's request-id wrapped command and matching element result.
+- Kept slot proposal serialized per drained batch, so batching reduces consensus rounds without widening the existing local proposal race surface.
+- Added regression coverage proving concurrent client commands share one applied batch slot, still return individual write results, and split before exceeding peer request budgets.
+- Documented automatic batching behavior in the README.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Accepted finding: the first batcher draft could combine individually valid client commands into a peer `/record` or `/apply` body larger than the configured peer request limit. Fixed by sizing candidate batches against worst-case serialized peer request bodies and splitting before the limit.
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:

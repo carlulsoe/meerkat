@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
@@ -31,7 +31,7 @@ use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, Mutex};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 
@@ -42,6 +42,8 @@ const HIGHEST_PRIORITY: Priority = u64::MAX;
 const STEP_LIMIT: Step = 4 * 256;
 const DECISION_BATCH_LIMIT: usize = 256;
 const CATCH_UP_BATCH_LIMIT: usize = 1024;
+const CLIENT_BATCH_LIMIT: usize = 16;
+const CLIENT_BATCH_WINDOW: Duration = Duration::from_millis(10);
 const SNAPSHOT_INTERVAL: Slot = 8;
 const PEER_SIGNATURE_WINDOW: Duration = Duration::from_secs(5 * 60);
 const PEER_REQUEST_HEADROOM_BYTES: usize = 64 * 1024;
@@ -117,8 +119,22 @@ pub struct AppState {
     client: Client,
     inner: Arc<Mutex<NodeState>>,
     client_command_lock: Arc<Mutex<()>>,
+    client_batcher: Arc<Mutex<ClientBatcher>>,
     hedge_observations: Arc<StdMutex<HedgeObservations>>,
 }
+
+#[derive(Default)]
+struct ClientBatcher {
+    queue: VecDeque<QueuedClientCommand>,
+    draining: bool,
+}
+
+struct QueuedClientCommand {
+    command: Command,
+    reply: oneshot::Sender<ClientBatchResult>,
+}
+
+type ClientBatchResult = std::result::Result<ClientResponse, String>;
 
 #[derive(Debug)]
 struct NodeState {
@@ -300,6 +316,7 @@ impl AppState {
             inner: Arc::new(Mutex::new(node_state)),
             config: Arc::new(StdMutex::new(config)),
             client_command_lock: Arc::new(Mutex::new(())),
+            client_batcher: Arc::new(Mutex::new(ClientBatcher::default())),
             hedge_observations: Arc::new(StdMutex::new(HedgeObservations::default())),
             client: build_http_client(Duration::from_secs(3), &outbound_tls)
                 .context("build HTTP client")?,
@@ -655,12 +672,85 @@ impl AppState {
         request_id: RequestId,
         command: Command,
     ) -> Result<ClientResponse> {
-        self.catch_up_from_peers().await?;
-        let _command_guard = self.client_command_lock.lock().await;
-        let mut attempts = 0;
         let command = Command::Request {
             id: request_id,
             command: Box::new(command),
+        };
+        let (reply, should_drive) = {
+            let (sender, reply) = oneshot::channel();
+            let mut batcher = self.client_batcher.lock().await;
+            batcher.queue.push_back(QueuedClientCommand {
+                command,
+                reply: sender,
+            });
+            let should_drive = !batcher.draining;
+            if should_drive {
+                batcher.draining = true;
+            }
+            (reply, should_drive)
+        };
+
+        if should_drive {
+            let state = self.clone();
+            tokio::spawn(async move {
+                state.drive_client_batches().await;
+            });
+        }
+
+        reply
+            .await
+            .map_err(|_| anyhow!("client batcher closed before replying"))?
+            .map_err(anyhow::Error::msg)
+    }
+
+    async fn drive_client_batches(self) {
+        loop {
+            tokio::time::sleep(CLIENT_BATCH_WINDOW).await;
+            let entries = {
+                let mut batcher = self.client_batcher.lock().await;
+                if batcher.queue.is_empty() {
+                    batcher.draining = false;
+                    return;
+                }
+                let config = self.config();
+                let take = client_batch_take(&batcher.queue, &config);
+                batcher.queue.drain(..take).collect::<Vec<_>>()
+            };
+
+            let responses = self.propose_client_batch(&entries).await;
+            match responses {
+                Ok(responses) => {
+                    for (entry, response) in entries.into_iter().zip(responses) {
+                        let _ = entry.reply.send(Ok(response));
+                    }
+                }
+                Err(error) => {
+                    let error = error.to_string();
+                    for entry in entries {
+                        let _ = entry.reply.send(Err(error.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    async fn propose_client_batch(
+        &self,
+        entries: &[QueuedClientCommand],
+    ) -> Result<Vec<ClientResponse>> {
+        self.catch_up_from_peers().await?;
+        let _command_guard = self.client_command_lock.lock().await;
+        let mut attempts = 0;
+        let commands = entries
+            .iter()
+            .map(|entry| entry.command.clone())
+            .collect::<Vec<_>>();
+        let proposed = if commands.len() == 1 {
+            commands[0].clone()
+        } else {
+            Command::Batch {
+                commands: commands.clone(),
+            }
         };
 
         loop {
@@ -670,18 +760,36 @@ impl AppState {
             }
 
             let slot = self.reserve_slot().await;
-            let decision = self.propose_slot(slot, command.clone()).await?;
+            let decision = self.propose_slot(slot, proposed.clone()).await?;
             let result = self
                 .apply_and_broadcast(decision.slot, decision.value.clone())
                 .await?;
 
-            if decision.value == command {
-                return Ok(ClientResponse {
-                    slot: decision.slot,
-                    decided: decision.value,
-                    result,
-                    fast_path: decision.fast_path,
-                });
+            if decision.value == proposed {
+                let results = if commands.len() == 1 {
+                    vec![result]
+                } else {
+                    match result {
+                        CommandResult::Batch(results) if results.len() == commands.len() => results,
+                        CommandResult::Batch(results) => bail!(
+                            "batch result length {} did not match command length {}",
+                            results.len(),
+                            commands.len()
+                        ),
+                        other => bail!("batch command returned non-batch result {other:?}"),
+                    }
+                };
+                return Ok(commands
+                    .iter()
+                    .cloned()
+                    .zip(results)
+                    .map(|(command, result)| ClientResponse {
+                        slot: decision.slot,
+                        decided: command,
+                        result,
+                        fast_path: decision.fast_path,
+                    })
+                    .collect());
             }
         }
     }
@@ -1027,6 +1135,59 @@ where
 
 fn quorum_size(peer_count: usize) -> usize {
     peer_count / 2 + 1
+}
+
+fn client_batch_take(queue: &VecDeque<QueuedClientCommand>, config: &NodeConfig) -> usize {
+    let limit = CLIENT_BATCH_LIMIT.min(queue.len());
+    let mut commands = Vec::new();
+    let mut take = 0;
+
+    for index in 0..limit {
+        let mut candidate = commands.clone();
+        candidate.push(queue[index].command.clone());
+        let proposed = if candidate.len() == 1 {
+            candidate[0].clone()
+        } else {
+            Command::Batch {
+                commands: candidate.clone(),
+            }
+        };
+
+        if index > 0 && !command_fits_peer_request_budget(&proposed, config) {
+            break;
+        }
+
+        commands = candidate;
+        take += 1;
+    }
+
+    take.max(1)
+}
+
+fn command_fits_peer_request_budget(command: &Command, config: &NodeConfig) -> bool {
+    peer_command_request_bytes(command, config)
+        .map(|bytes| bytes <= config.max_peer_request_bytes)
+        .unwrap_or(false)
+}
+
+fn peer_command_request_bytes(command: &Command, config: &NodeConfig) -> Result<usize> {
+    let record = RecordRequest {
+        slot: Slot::MAX,
+        step: STEP_LIMIT,
+        proposal: Proposal::new(HIGHEST_PRIORITY, config.id, command.clone()),
+    };
+    let apply = ApplyRequest {
+        slot: Slot::MAX,
+        command: command.clone(),
+    };
+
+    let record_len = serde_json::to_vec(&record)
+        .context("encode worst-case record request for batch sizing")?
+        .len();
+    let apply_len = serde_json::to_vec(&apply)
+        .context("encode worst-case apply request for batch sizing")?
+        .len();
+    Ok(record_len.max(apply_len))
 }
 
 impl NodeState {
@@ -3217,6 +3378,35 @@ mod tests {
         parsed
     }
 
+    fn single_peer_state() -> AppState {
+        AppState::new(NodeConfig {
+            id: 1,
+            leader: Some(1),
+            cluster_generation: 0,
+            hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            node_signing_key: "node-1-key".into(),
+            peer_signing_keys: HashMap::new(),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
+            data_dir: None,
+            cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
+            peers: vec![Peer {
+                id: 1,
+                url: "http://127.0.0.1:1".into(),
+            }],
+        })
+        .unwrap()
+    }
+
+    fn queued_client_command(command: Command) -> QueuedClientCommand {
+        let (reply, _receiver) = oneshot::channel();
+        QueuedClientCommand { command, reply }
+    }
+
     fn two_peer_state() -> AppState {
         AppState::new(NodeConfig {
             id: 1,
@@ -4479,6 +4669,95 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_client_commands_are_batched_into_one_slot() {
+        let state = single_peer_state();
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+
+        let submit = |request_id: &str, key: &str, value: &str| {
+            let state = state.clone();
+            let barrier = Arc::clone(&barrier);
+            let request_id = RequestId(request_id.to_string());
+            let key = key.to_string();
+            let value = value.to_string();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                state
+                    .propose_client_command(request_id, Command::Put { key, value })
+                    .await
+                    .unwrap()
+            })
+        };
+
+        let first = submit("batch-a", "batch/a", "one");
+        let second = submit("batch-b", "batch/b", "two");
+        barrier.wait().await;
+
+        let first = first.await.unwrap();
+        let second = second.await.unwrap();
+
+        assert_eq!(first.slot, second.slot);
+        assert_eq!(first.result, CommandResult::Written);
+        assert_eq!(second.result, CommandResult::Written);
+        assert!(first.fast_path);
+        assert!(second.fast_path);
+
+        let inner = state.inner.lock().await;
+        assert_eq!(inner.next_apply, 1);
+        let applied = inner.applied_commands.get(&0).unwrap();
+        match applied {
+            Command::Batch { commands } => {
+                assert_eq!(commands.len(), 2);
+                assert!(commands.contains(&first.decided));
+                assert!(commands.contains(&second.decided));
+            }
+            other => panic!("expected batched command, got {other:?}"),
+        }
+        assert_eq!(inner.kv.stale_value("batch/a"), Some("one"));
+        assert_eq!(inner.kv.stale_value("batch/b"), Some("two"));
+    }
+
+    #[test]
+    fn client_batch_take_splits_before_peer_request_budget_is_exceeded() {
+        let mut config = single_peer_state().config();
+        config.max_client_request_bytes = 50_000;
+        config.max_peer_request_bytes =
+            config.max_client_request_bytes + PEER_REQUEST_HEADROOM_BYTES;
+
+        let mut value_len = 1024;
+        let command = loop {
+            let command = Command::Request {
+                id: RequestId(format!("large-{value_len}")),
+                command: Box::new(Command::Put {
+                    key: "large".into(),
+                    value: "x".repeat(value_len),
+                }),
+            };
+            let two = Command::Batch {
+                commands: vec![command.clone(), command.clone()],
+            };
+            let three = Command::Batch {
+                commands: vec![command.clone(), command.clone(), command.clone()],
+            };
+            if command_fits_peer_request_budget(&command, &config)
+                && command_fits_peer_request_budget(&two, &config)
+                && !command_fits_peer_request_budget(&three, &config)
+            {
+                break command;
+            }
+            value_len += 1024;
+            assert!(value_len < config.max_client_request_bytes);
+        };
+
+        let queue = VecDeque::from(vec![
+            queued_client_command(command.clone()),
+            queued_client_command(command.clone()),
+            queued_client_command(command),
+        ]);
+
+        assert_eq!(client_batch_take(&queue, &config), 2);
     }
 
     #[tokio::test]
