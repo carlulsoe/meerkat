@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{header::CONTENT_TYPE, HeaderMap};
+use axum::http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post, MethodRouter};
 use axum::{Json, Router};
@@ -178,6 +178,20 @@ pub struct Health {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Readiness {
+    pub ready: bool,
+    pub id: NodeId,
+    pub cluster_generation: u64,
+    pub peer_count: usize,
+    pub quorum_size: usize,
+    pub leader: Option<NodeId>,
+    pub leader_known: bool,
+    pub durable: bool,
+    pub next_apply: Slot,
+    pub next_propose: Slot,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ReloadClusterResponse {
     pub previous_generation: u64,
     pub current_generation: u64,
@@ -233,6 +247,8 @@ impl AppState {
         let max_peer_request_bytes = config.max_peer_request_bytes;
         Router::new()
             .route("/health", get(health))
+            .route("/ready", get(ready))
+            .route("/metrics", get(metrics))
             .route("/record", limited(post(record), max_peer_request_bytes))
             .route("/command", limited(post(command), max_client_request_bytes))
             .route(
@@ -255,6 +271,135 @@ impl AppState {
             .lock()
             .expect("node config lock poisoned")
             .clone()
+    }
+
+    async fn readiness(&self) -> Readiness {
+        let config = self.config();
+        let inner = self.inner.lock().await;
+        let peer_count = config.peers.len();
+        let quorum_size = quorum_size(peer_count);
+        let leader_known = config
+            .leader
+            .is_none_or(|leader| config.peers.iter().any(|peer| peer.id == leader));
+        let cursors_valid = inner.next_propose >= inner.next_apply;
+        Readiness {
+            ready: peer_count > 0 && leader_known && cursors_valid,
+            id: config.id,
+            cluster_generation: config.cluster_generation,
+            peer_count,
+            quorum_size,
+            leader: config.leader,
+            leader_known,
+            durable: config.data_dir.is_some(),
+            next_apply: inner.next_apply,
+            next_propose: inner.next_propose,
+        }
+    }
+
+    async fn metrics_text(&self) -> String {
+        let config = self.config();
+        let inner = self.inner.lock().await;
+        let next_apply = inner.next_apply;
+        let next_propose = inner.next_propose;
+        let pending_decisions = inner.decided.len();
+        let applied_commands = inner.applied_commands.len();
+        let applied_results = inner.applied_results.len();
+        let last_snapshot_next_apply = inner.last_snapshot_next_apply;
+        drop(inner);
+
+        let observations = self
+            .hedge_observations
+            .lock()
+            .expect("hedge observations lock poisoned")
+            .peers
+            .clone();
+        let mut body = String::new();
+        body.push_str("# HELP meerkat_node_info Static node identity and cluster generation.\n");
+        body.push_str("# TYPE meerkat_node_info gauge\n");
+        body.push_str(&format!(
+            "meerkat_node_info{{node_id=\"{}\",cluster_generation=\"{}\"}} 1\n",
+            config.id, config.cluster_generation
+        ));
+        body.push_str("# HELP meerkat_cluster_generation Active cluster manifest generation.\n");
+        body.push_str("# TYPE meerkat_cluster_generation gauge\n");
+        body.push_str(&format!(
+            "meerkat_cluster_generation {}\n",
+            config.cluster_generation
+        ));
+        body.push_str(
+            "# HELP meerkat_peer_count Configured cluster peer count including this node.\n",
+        );
+        body.push_str("# TYPE meerkat_peer_count gauge\n");
+        body.push_str(&format!("meerkat_peer_count {}\n", config.peers.len()));
+        body.push_str("# HELP meerkat_quorum_size Majority quorum size for configured peers.\n");
+        body.push_str("# TYPE meerkat_quorum_size gauge\n");
+        body.push_str(&format!(
+            "meerkat_quorum_size {}\n",
+            quorum_size(config.peers.len())
+        ));
+        body.push_str("# HELP meerkat_log_next_apply Next slot the state machine will apply.\n");
+        body.push_str("# TYPE meerkat_log_next_apply gauge\n");
+        body.push_str(&format!("meerkat_log_next_apply {next_apply}\n"));
+        body.push_str("# HELP meerkat_log_next_propose Next slot local proposers will reserve.\n");
+        body.push_str("# TYPE meerkat_log_next_propose gauge\n");
+        body.push_str(&format!("meerkat_log_next_propose {next_propose}\n"));
+        body.push_str("# HELP meerkat_decided_pending_slots Decided slots retained pending application or catch-up export.\n");
+        body.push_str("# TYPE meerkat_decided_pending_slots gauge\n");
+        body.push_str(&format!(
+            "meerkat_decided_pending_slots {pending_decisions}\n"
+        ));
+        body.push_str("# HELP meerkat_applied_command_slots Applied command history slots retained locally.\n");
+        body.push_str("# TYPE meerkat_applied_command_slots gauge\n");
+        body.push_str(&format!(
+            "meerkat_applied_command_slots {applied_commands}\n"
+        ));
+        body.push_str(
+            "# HELP meerkat_applied_result_slots Applied result history slots retained locally.\n",
+        );
+        body.push_str("# TYPE meerkat_applied_result_slots gauge\n");
+        body.push_str(&format!("meerkat_applied_result_slots {applied_results}\n"));
+        body.push_str(
+            "# HELP meerkat_snapshot_next_apply Last next_apply value persisted in a snapshot.\n",
+        );
+        body.push_str("# TYPE meerkat_snapshot_next_apply gauge\n");
+        body.push_str(&format!(
+            "meerkat_snapshot_next_apply {last_snapshot_next_apply}\n"
+        ));
+        body.push_str(
+            "# HELP meerkat_durable_enabled Whether this node was started with a data directory.\n",
+        );
+        body.push_str("# TYPE meerkat_durable_enabled gauge\n");
+        body.push_str(&format!(
+            "meerkat_durable_enabled {}\n",
+            usize::from(config.data_dir.is_some())
+        ));
+        body.push_str("# HELP meerkat_hedge_peer_successes_total Successful hedged proposer responses by peer.\n");
+        body.push_str("# TYPE meerkat_hedge_peer_successes_total counter\n");
+        body.push_str(
+            "# HELP meerkat_hedge_peer_failures_total Failed hedged proposer responses by peer.\n",
+        );
+        body.push_str("# TYPE meerkat_hedge_peer_failures_total counter\n");
+        body.push_str(
+            "# HELP meerkat_hedge_peer_latency_score_micros Adaptive latency score by peer.\n",
+        );
+        body.push_str("# TYPE meerkat_hedge_peer_latency_score_micros gauge\n");
+        let mut peers = observations.into_iter().collect::<Vec<_>>();
+        peers.sort_by_key(|(peer_id, _)| *peer_id);
+        for (peer_id, stats) in peers {
+            body.push_str(&format!(
+                "meerkat_hedge_peer_successes_total{{peer_id=\"{peer_id}\"}} {}\n",
+                stats.successes
+            ));
+            body.push_str(&format!(
+                "meerkat_hedge_peer_failures_total{{peer_id=\"{peer_id}\"}} {}\n",
+                stats.failures
+            ));
+            body.push_str(&format!(
+                "meerkat_hedge_peer_latency_score_micros{{peer_id=\"{peer_id}\"}} {}\n",
+                stats.latency_score_micros
+            ));
+        }
+        body
     }
 
     fn reload_cluster_manifest(&self) -> Result<ReloadClusterResponse> {
@@ -799,6 +944,10 @@ where
     route
         .layer::<_, Infallible>(DefaultBodyLimit::max(max_request_bytes))
         .layer::<_, Infallible>(RequestBodyLimitLayer::new(max_request_bytes))
+}
+
+fn quorum_size(peer_count: usize) -> usize {
+    peer_count / 2 + 1
 }
 
 impl NodeState {
@@ -1728,6 +1877,34 @@ pub async fn fetch_health(node: &str) -> Result<Health> {
         .context("decode health")
 }
 
+pub async fn fetch_readiness(node: &str) -> Result<Readiness> {
+    let client = Client::new();
+    client
+        .get(format!("{}/ready", node.trim_end_matches('/')))
+        .send()
+        .await
+        .context("fetch readiness")?
+        .error_for_status()
+        .context("readiness status")?
+        .json::<Readiness>()
+        .await
+        .context("decode readiness")
+}
+
+pub async fn fetch_metrics(node: &str) -> Result<String> {
+    let client = Client::new();
+    client
+        .get(format!("{}/metrics", node.trim_end_matches('/')))
+        .send()
+        .await
+        .context("fetch metrics")?
+        .error_for_status()
+        .context("metrics status")?
+        .text()
+        .await
+        .context("decode metrics")
+}
+
 pub async fn reload_cluster(node: &str, token: &str) -> Result<ReloadClusterResponse> {
     let client = Client::new();
     client
@@ -1755,6 +1932,25 @@ async fn health(State(state): State<AppState>) -> Json<Health> {
         next_apply: inner.next_apply,
         next_propose: inner.next_propose,
     })
+}
+
+async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Readiness>) {
+    let readiness = state.readiness().await;
+    let status = if readiness.ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(readiness))
+}
+
+async fn metrics(
+    State(state): State<AppState>,
+) -> ([(axum::http::HeaderName, &'static str); 1], String) {
+    (
+        [(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        state.metrics_text().await,
+    )
 }
 
 async fn record(
@@ -2453,6 +2649,67 @@ mod tests {
         assert_eq!(response.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(state.inner.lock().await.next_apply, 0);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn readiness_reports_runtime_state() {
+        let state = two_peer_state();
+
+        let (status, Json(readiness)) = ready(State(state)).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(readiness.ready);
+        assert_eq!(readiness.id, 1);
+        assert_eq!(readiness.peer_count, 2);
+        assert_eq!(readiness.quorum_size, 2);
+        assert_eq!(readiness.leader, Some(1));
+        assert!(readiness.leader_known);
+        assert!(!readiness.durable);
+        assert_eq!(readiness.next_apply, 0);
+        assert_eq!(readiness.next_propose, 0);
+    }
+
+    #[tokio::test]
+    async fn readiness_rejects_unknown_runtime_leader() {
+        let state = two_peer_state();
+        state.config.lock().unwrap().leader = Some(99);
+
+        let (status, Json(readiness)) = ready(State(state)).await;
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!readiness.ready);
+        assert!(!readiness.leader_known);
+    }
+
+    #[tokio::test]
+    async fn metrics_exports_cluster_log_and_hedge_gauges() {
+        let state = two_peer_state();
+        {
+            let mut inner = state.inner.lock().await;
+            inner
+                .apply_decision(
+                    0,
+                    Command::Put {
+                        key: "observed".into(),
+                        value: "yes".into(),
+                    },
+                )
+                .unwrap();
+        }
+        state.record_hedge_success(2, Duration::from_millis(5));
+        state.record_hedge_failure(2);
+
+        let (_, body) = metrics(State(state)).await;
+
+        assert!(body.contains("meerkat_node_info{node_id=\"1\",cluster_generation=\"0\"} 1"));
+        assert!(body.contains("meerkat_peer_count 2"));
+        assert!(body.contains("meerkat_quorum_size 2"));
+        assert!(body.contains("meerkat_log_next_apply 1"));
+        assert!(body.contains("meerkat_log_next_propose 1"));
+        assert!(body.contains("meerkat_applied_command_slots 1"));
+        assert!(body.contains("meerkat_durable_enabled 0"));
+        assert!(body.contains("meerkat_hedge_peer_successes_total{peer_id=\"2\"} 1"));
+        assert!(body.contains("meerkat_hedge_peer_failures_total{peer_id=\"2\"} 1"));
     }
 
     #[test]

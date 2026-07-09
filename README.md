@@ -98,6 +98,8 @@ target/debug/meerkat-node lease-get --node http://127.0.0.1:7202 writer
 target/debug/meerkat-node lease-put --node http://127.0.0.1:7202 writer node-a 1 guarded-key guarded-value
 target/debug/meerkat-node txn --node http://127.0.0.1:7201 lease-put:writer:node-a:1:guarded-key=next-value
 target/debug/meerkat-node stale-get --node http://127.0.0.1:7201 alpha
+target/debug/meerkat-node ready --node http://127.0.0.1:7201
+target/debug/meerkat-node metrics --node http://127.0.0.1:7201
 ```
 
 `--cluster-token` authenticates peer-only recorder, apply, local-command, and decision catch-up RPCs. Peer-only RPCs also carry `x-meerkat-node-id`, `x-meerkat-timestamp-ms`, and `x-meerkat-signature`; they are accepted only when the claimed node ID is a configured remote peer and the HMAC-SHA256 signature verifies within the replay window. `--client-token` authenticates client commands and stale reads. Keep the cluster and client tokens distinct.
@@ -106,6 +108,7 @@ target/debug/meerkat-node stale-get --node http://127.0.0.1:7201 alpha
 `--cluster-config` points at the shared static membership manifest. The manifest leader is used unless `--leader` is supplied as an override. The older repeated `--peer id=url` form is still supported for development, but it cannot be mixed with `--cluster-config`.
 Peer URLs must use HTTPS unless they are loopback HTTP URLs for local development.
 Token comparison is constant-time, and peer RPCs are bound to configured node IDs plus per-node signing material, but the HTTP transport still needs production TLS/mTLS before internet-facing use.
+Nodes expose unauthenticated `/health`, `/ready`, and `/metrics` endpoints for local load balancers and scrape-based observability. `/ready` returns `503` when the runtime configuration is not ready to serve, and `/metrics` uses Prometheus text format for cluster generation, peer/quorum size, log cursors, snapshot progress, durability mode, and adaptive hedging observations.
 
 Manage future starts from a manifest:
 

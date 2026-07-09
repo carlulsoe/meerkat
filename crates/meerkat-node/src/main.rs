@@ -7,9 +7,10 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use meerkat_kv::{Command, LeaseGuard, RequestId, TxnCommand};
 use meerkat_node::{
-    fetch_health, load_cluster_manifest, parse_peer, read_cluster_manifest, read_stale,
-    reload_cluster, serve, submit_to_any, write_cluster_manifest, ClusterMember, NodeConfig,
-    Placement, DEFAULT_MAX_CLIENT_REQUEST_BYTES, DEFAULT_MAX_PEER_REQUEST_BYTES,
+    fetch_health, fetch_metrics, fetch_readiness, load_cluster_manifest, parse_peer,
+    read_cluster_manifest, read_stale, reload_cluster, serve, submit_to_any,
+    write_cluster_manifest, ClusterMember, NodeConfig, Placement, DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+    DEFAULT_MAX_PEER_REQUEST_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -127,6 +128,14 @@ enum Commands {
         key: String,
     },
     Health {
+        #[arg(long)]
+        node: String,
+    },
+    Ready {
+        #[arg(long)]
+        node: String,
+    },
+    Metrics {
         #[arg(long)]
         node: String,
     },
@@ -420,6 +429,14 @@ async fn main() -> Result<()> {
         }
         Commands::Health { node } => {
             println!("{:#?}", fetch_health(&node).await?);
+            Ok(())
+        }
+        Commands::Ready { node } => {
+            println!("{:#?}", fetch_readiness(&node).await?);
+            Ok(())
+        }
+        Commands::Metrics { node } => {
+            print!("{}", fetch_metrics(&node).await?);
             Ok(())
         }
         Commands::ClusterShow { cluster_config } => {

@@ -92,9 +92,18 @@ for port in 7201 7202 7203; do
     sleep 0.05
   done
   curl -fsS "http://127.0.0.1:$port/health" >/dev/null
+  curl -fsS "http://127.0.0.1:$port/ready" >/dev/null
+  curl -fsS "http://127.0.0.1:$port/metrics" >/dev/null
 done
 curl -fsS "http://127.0.0.1:7201/health" | tee "$LOG_DIR/health-generation.out" >/dev/null
 grep -q '"cluster_generation":4' "$LOG_DIR/health-generation.out"
+curl -fsS "http://127.0.0.1:7201/ready" | tee "$LOG_DIR/ready.out" >/dev/null
+grep -q '"ready":true' "$LOG_DIR/ready.out"
+grep -q '"quorum_size":2' "$LOG_DIR/ready.out"
+curl -fsS "http://127.0.0.1:7201/metrics" | tee "$LOG_DIR/metrics.out" >/dev/null
+grep -q 'meerkat_cluster_generation 4' "$LOG_DIR/metrics.out"
+grep -q 'meerkat_peer_count 3' "$LOG_DIR/metrics.out"
+grep -q 'meerkat_quorum_size 2' "$LOG_DIR/metrics.out"
 "$BIN" cluster-join --cluster-config "$CLUSTER_CONFIG" --id 4 --url http://127.0.0.1:7204 --region local --zone d >"$LOG_DIR/cluster-live-join-4.out"
 "$BIN" cluster-remove --cluster-config "$CLUSTER_CONFIG" --id 4 >"$LOG_DIR/cluster-live-remove-4.out"
 "$BIN" cluster-reload --node http://127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" | tee "$LOG_DIR/cluster-reload.out"

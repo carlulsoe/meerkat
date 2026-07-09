@@ -38,6 +38,7 @@ Status:
   - [x] P7c: Peer signing key rotation keyrings.
   - [x] P7d: Configurable HTTP request body limits.
 - [ ] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
+  - [x] P8a: Readiness and Prometheus-style metrics endpoints.
 - [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
 
 ## 2026-07-09 - P0: Production Target Ledger
@@ -534,6 +535,33 @@ Proof:
 Review:
 
 - Accepted finding: applying one global body cap to both client `/command` and larger peer protocol envelopes could let a client request pass the edge cap but fail internal replication. Fixed by splitting client and peer/admin caps and validating explicit envelope headroom.
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P8a: Readiness And Metrics
+
+Scope:
+
+- Added unauthenticated `/ready` for load balancer readiness with `200` when the runtime config is ready and `503` when it is not.
+- Added unauthenticated `/metrics` in Prometheus text format for node identity, cluster generation, peer count, quorum size, log cursors, pending/applied slot counts, snapshot progress, durability mode, and adaptive hedging observations.
+- Added `meerkat-node ready --node` and `meerkat-node metrics --node` operator commands.
+- Added focused coverage for readiness success, readiness failure on an invalid runtime leader, and metrics output after applied state plus hedging observations.
+- Extended the live test to verify `/ready` and `/metrics` on the running three-node cluster.
+- Documented the operational endpoints and scrape format in the README.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
