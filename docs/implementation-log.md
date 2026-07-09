@@ -39,6 +39,7 @@ Status:
   - [x] P7d: Configurable HTTP request body limits.
 - [ ] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
   - [x] P8a: Readiness and Prometheus-style metrics endpoints.
+  - [x] P8b: Offline durable node backup and restore tooling.
 - [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
 
 ## 2026-07-09 - P0: Production Target Ledger
@@ -562,6 +563,38 @@ Proof:
 
 Review:
 
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P8b: Durable Data Backup And Restore
+
+Scope:
+
+- Added offline `meerkat-node backup-data --id --data-dir --backup-dir` for durable node files.
+- Added offline `meerkat-node restore-data --id --data-dir --backup-dir [--force]` for restoring durable node files from a checked backup manifest.
+- Validated source backups and restored data by replaying existing checksummed durable node state.
+- Copied only known node snapshot, command-log, and recorder-log files with atomic destination installs.
+- Wrote a backup manifest containing the node ID, format version, copied files, and replay cursors.
+- Rejected restore manifests with unexpected or duplicate file names and refused to overwrite existing node data unless `--force` is supplied.
+- Added unit coverage for replayable backup/restore and overwrite refusal.
+- Extended the live test to back up node 1, remove its data directory, restore it, then restart and verify existing replicated state.
+- Documented the offline maintenance workflow in the README.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Accepted finding: `restore-data --force` removed existing durable files before proving the backup files existed and replayed successfully. Fixed by prechecking no-force overwrites before staging, validating the backup in a staging directory, preserving existing files in a rollback directory during forced install, and adding a regression test that an incomplete backup leaves existing state intact.
+- Accepted finding: `backup-data` copied directly into an existing backup directory before writing the manifest, so a failed backup could corrupt the previous bundle. Fixed by staging the full backup directory, validating the staged copy, publishing it with rollback of the previous backup directory, and adding a regression test that a failed backup leaves the previous backup restorable.
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 

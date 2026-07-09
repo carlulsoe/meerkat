@@ -201,6 +201,15 @@ pub struct ReloadClusterResponse {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NodeDataBackupReport {
+    pub node_id: NodeId,
+    pub backup_format_version: u32,
+    pub files: Vec<String>,
+    pub next_apply: Slot,
+    pub next_propose: Slot,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct NodeSnapshot {
     next_apply: Slot,
     next_propose: Slot,
@@ -1475,6 +1484,327 @@ fn sorted_peer_ids(peers: &[Peer]) -> Vec<NodeId> {
     let mut ids = peers.iter().map(|peer| peer.id).collect::<Vec<_>>();
     ids.sort_unstable();
     ids
+}
+
+fn node_data_files(id: NodeId, dir: &FsPath) -> [(&'static str, PathBuf); 3] {
+    [
+        ("snapshot", dir.join(format!("node-{id}-snapshot.json"))),
+        ("commands", dir.join(format!("node-{id}-commands.jsonl"))),
+        ("records", dir.join(format!("node-{id}-records.jsonl"))),
+    ]
+}
+
+fn backup_manifest_path(backup_dir: &FsPath, id: NodeId) -> PathBuf {
+    backup_dir.join(format!("node-{id}-backup.json"))
+}
+
+fn sync_file(path: &FsPath) -> Result<()> {
+    fs::File::open(path)
+        .with_context(|| format!("open {} for sync", path.display()))?
+        .sync_all()
+        .with_context(|| format!("sync {}", path.display()))
+}
+
+fn copy_atomic(source: &FsPath, dest: &FsPath) -> Result<()> {
+    let temp = dest.with_extension("tmp");
+    fs::copy(source, &temp)
+        .with_context(|| format!("copy {} to {}", source.display(), temp.display()))?;
+    sync_file(&temp)?;
+    fs::rename(&temp, dest)
+        .with_context(|| format!("install {} over {}", temp.display(), dest.display()))?;
+    sync_parent_dir(dest)
+}
+
+fn write_backup_manifest(path: &FsPath, report: &NodeDataBackupReport) -> Result<()> {
+    let temp_path = path.with_extension("json.tmp");
+    {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&temp_path)
+            .with_context(|| format!("open backup manifest temp {}", temp_path.display()))?;
+        serde_json::to_writer_pretty(&mut file, report)
+            .with_context(|| format!("write backup manifest {}", temp_path.display()))?;
+        writeln!(file)
+            .with_context(|| format!("finish backup manifest {}", temp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync backup manifest temp {}", temp_path.display()))?;
+    }
+    fs::rename(&temp_path, path).with_context(|| {
+        format!(
+            "install backup manifest {} over {}",
+            temp_path.display(),
+            path.display()
+        )
+    })?;
+    sync_parent_dir(path)
+}
+
+fn stable_parent(path: &FsPath) -> &FsPath {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| FsPath::new("."))
+}
+
+fn rollback_directory_publish(dest: &FsPath, rollback_dir: &FsPath) {
+    if dest.exists() {
+        let _ = fs::remove_dir_all(dest);
+    }
+    if rollback_dir.exists() {
+        let _ = fs::rename(rollback_dir, dest);
+    }
+}
+
+fn publish_staged_directory(
+    staging_dir: &FsPath,
+    dest: &FsPath,
+    rollback_dir: &FsPath,
+) -> Result<()> {
+    if dest.exists() {
+        if !dest.is_dir() {
+            bail!(
+                "backup path {} exists but is not a directory",
+                dest.display()
+            );
+        }
+        fs::rename(dest, rollback_dir)
+            .with_context(|| format!("move existing backup {} to rollback", dest.display()))?;
+    }
+    if let Err(error) = fs::rename(staging_dir, dest) {
+        rollback_directory_publish(dest, rollback_dir);
+        return Err(error).with_context(|| {
+            format!(
+                "publish staged backup {} to {}",
+                staging_dir.display(),
+                dest.display()
+            )
+        });
+    }
+    sync_parent_dir(dest)?;
+    let _ = fs::remove_dir_all(rollback_dir);
+    Ok(())
+}
+
+fn rollback_restore(id: NodeId, data_dir: &FsPath, rollback_dir: &FsPath, installed: &[String]) {
+    for name in installed {
+        let _ = fs::remove_file(data_dir.join(name));
+    }
+    for (_, dest) in node_data_files(id, data_dir) {
+        let Some(name) = dest.file_name() else {
+            continue;
+        };
+        let rollback = rollback_dir.join(name);
+        if rollback.exists() {
+            let _ = fs::rename(&rollback, &dest);
+        }
+    }
+    let _ = fs::remove_dir_all(rollback_dir);
+}
+
+fn install_restored_node_files(
+    id: NodeId,
+    data_dir: &FsPath,
+    staging_dir: &FsPath,
+    files: &[String],
+    force: bool,
+) -> Result<()> {
+    fs::create_dir_all(data_dir)
+        .with_context(|| format!("create data dir {}", data_dir.display()))?;
+    for (_, dest) in node_data_files(id, data_dir) {
+        if dest.exists() && !force {
+            bail!(
+                "destination node data file {} exists; pass --force to replace it",
+                dest.display()
+            );
+        }
+    }
+
+    let rollback_dir = data_dir.join(format!(
+        ".node-{id}-restore-rollback-{}",
+        current_time_millis()?
+    ));
+    fs::create_dir_all(&rollback_dir)
+        .with_context(|| format!("create restore rollback dir {}", rollback_dir.display()))?;
+    for (_, dest) in node_data_files(id, data_dir) {
+        if !dest.exists() {
+            continue;
+        }
+        let Some(name) = dest.file_name() else {
+            bail!("node data path {} has no file name", dest.display());
+        };
+        fs::rename(&dest, rollback_dir.join(name))
+            .with_context(|| format!("move {} to restore rollback", dest.display()))?;
+    }
+
+    let mut installed = Vec::new();
+    for name in files {
+        let source = staging_dir.join(name);
+        let dest = data_dir.join(name);
+        if let Err(error) = fs::rename(&source, &dest) {
+            rollback_restore(id, data_dir, &rollback_dir, &installed);
+            return Err(error).with_context(|| {
+                format!(
+                    "install restored node data {} over {}",
+                    source.display(),
+                    dest.display()
+                )
+            });
+        }
+        installed.push(name.clone());
+    }
+    if let Err(error) = sync_file(data_dir) {
+        rollback_restore(id, data_dir, &rollback_dir, &installed);
+        return Err(error);
+    }
+    fs::remove_dir_all(&rollback_dir)
+        .with_context(|| format!("remove restore rollback dir {}", rollback_dir.display()))
+}
+
+pub fn backup_node_data(
+    id: NodeId,
+    data_dir: impl AsRef<FsPath>,
+    backup_dir: impl AsRef<FsPath>,
+) -> Result<NodeDataBackupReport> {
+    let data_dir = data_dir.as_ref();
+    let backup_dir = backup_dir.as_ref();
+    if !data_dir.is_dir() {
+        bail!("data dir {} does not exist", data_dir.display());
+    }
+    let state = load_node_state(id, Some(data_dir)).context("validate source node data")?;
+    let backup_parent = stable_parent(backup_dir);
+    fs::create_dir_all(backup_parent)
+        .with_context(|| format!("create backup parent dir {}", backup_parent.display()))?;
+    let staging_dir = backup_parent.join(format!(
+        ".node-{id}-backup-staging-{}",
+        current_time_millis()?
+    ));
+    let rollback_dir = backup_parent.join(format!(
+        ".node-{id}-backup-rollback-{}",
+        current_time_millis()?
+    ));
+    if staging_dir.exists() || rollback_dir.exists() {
+        bail!("backup staging or rollback directory already exists");
+    }
+    fs::create_dir_all(&staging_dir)
+        .with_context(|| format!("create backup staging dir {}", staging_dir.display()))?;
+    let mut files = Vec::new();
+    for (_, source) in node_data_files(id, data_dir) {
+        if !source.exists() {
+            continue;
+        }
+        let Some(name) = source.file_name() else {
+            bail!("node data path {} has no file name", source.display());
+        };
+        let name = name.to_string_lossy().to_string();
+        copy_atomic(&source, &staging_dir.join(&name))?;
+        files.push(name);
+    }
+    files.sort();
+    let report = NodeDataBackupReport {
+        node_id: id,
+        backup_format_version: DURABLE_FORMAT_VERSION,
+        files,
+        next_apply: state.next_apply,
+        next_propose: state.next_propose,
+    };
+    write_backup_manifest(&backup_manifest_path(&staging_dir, id), &report)?;
+    let staged = load_node_state(id, Some(&staging_dir)).context("validate staged backup data")?;
+    if staged.next_apply != report.next_apply || staged.next_propose != report.next_propose {
+        bail!(
+            "staged backup cursors next_apply={} next_propose={} do not match source next_apply={} next_propose={}",
+            staged.next_apply,
+            staged.next_propose,
+            report.next_apply,
+            report.next_propose
+        );
+    }
+    publish_staged_directory(&staging_dir, backup_dir, &rollback_dir)?;
+    Ok(report)
+}
+
+pub fn restore_node_data(
+    id: NodeId,
+    data_dir: impl AsRef<FsPath>,
+    backup_dir: impl AsRef<FsPath>,
+    force: bool,
+) -> Result<NodeDataBackupReport> {
+    let data_dir = data_dir.as_ref();
+    let backup_dir = backup_dir.as_ref();
+    let manifest_path = backup_manifest_path(backup_dir, id);
+    let raw = fs::read_to_string(&manifest_path)
+        .with_context(|| format!("read backup manifest {}", manifest_path.display()))?;
+    let report = serde_json::from_str::<NodeDataBackupReport>(&raw)
+        .with_context(|| format!("parse backup manifest {}", manifest_path.display()))?;
+    if report.node_id != id {
+        bail!(
+            "backup node id {} does not match requested node id {id}",
+            report.node_id
+        );
+    }
+    if report.backup_format_version != DURABLE_FORMAT_VERSION {
+        bail!(
+            "unsupported backup format version {}",
+            report.backup_format_version
+        );
+    }
+    let allowed_files = node_data_files(id, data_dir)
+        .into_iter()
+        .filter_map(|(_, path)| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_string())
+        })
+        .collect::<HashSet<_>>();
+    let mut expected_files = HashSet::with_capacity(report.files.len());
+    for name in &report.files {
+        if !allowed_files.contains(name) {
+            bail!("backup manifest contains unexpected node data file {name}");
+        }
+        if !expected_files.insert(name.clone()) {
+            bail!("backup manifest contains duplicate node data file {name}");
+        }
+    }
+    for (_, dest) in node_data_files(id, data_dir) {
+        if dest.exists() && !force {
+            bail!(
+                "destination node data file {} exists; pass --force to replace it",
+                dest.display()
+            );
+        }
+    }
+    let staging_dir = data_dir.with_file_name(format!(
+        ".node-{id}-restore-staging-{}",
+        current_time_millis()?
+    ));
+    if staging_dir.exists() {
+        bail!(
+            "restore staging dir {} already exists",
+            staging_dir.display()
+        );
+    }
+    fs::create_dir_all(&staging_dir)
+        .with_context(|| format!("create restore staging dir {}", staging_dir.display()))?;
+    for name in &report.files {
+        let source = backup_dir.join(name);
+        if !source.is_file() {
+            bail!("backup file {} is missing", source.display());
+        }
+        copy_atomic(&source, &staging_dir.join(name))?;
+    }
+    let restored = load_node_state(id, Some(&staging_dir)).context("validate staged node data")?;
+    if restored.next_apply != report.next_apply || restored.next_propose != report.next_propose {
+        bail!(
+            "restored node cursors next_apply={} next_propose={} do not match backup next_apply={} next_propose={}",
+            restored.next_apply,
+            restored.next_propose,
+            report.next_apply,
+            report.next_propose
+        );
+    }
+    install_restored_node_files(id, data_dir, &staging_dir, &report.files, force)?;
+    fs::remove_dir_all(&staging_dir)
+        .with_context(|| format!("remove restore staging dir {}", staging_dir.display()))?;
+    Ok(report)
 }
 
 pub fn read_cluster_manifest(path: impl AsRef<FsPath>) -> Result<ClusterManifest> {
@@ -3632,6 +3962,132 @@ mod tests {
                 value: "v7".into()
             })
         );
+    }
+
+    #[test]
+    fn backup_and_restore_node_data_preserves_replayable_state() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let restore_dir = tempfile::tempdir().unwrap();
+        let restore_path = restore_dir.path().join("node1");
+        let mut state = load_node_state(1, Some(source_dir.path())).unwrap();
+        state
+            .apply_decision(
+                0,
+                Command::Put {
+                    key: "backup/key".into(),
+                    value: "value".into(),
+                },
+            )
+            .unwrap();
+        state
+            .apply_decision(
+                1,
+                Command::Put {
+                    key: "backup/second".into(),
+                    value: "two".into(),
+                },
+            )
+            .unwrap();
+        state.persist_snapshot().unwrap();
+
+        let backup = backup_node_data(1, source_dir.path(), backup_dir.path()).unwrap();
+        let restored = restore_node_data(1, &restore_path, backup_dir.path(), false).unwrap();
+        let restored_state = load_node_state(1, Some(&restore_path)).unwrap();
+
+        assert_eq!(backup, restored);
+        assert_eq!(backup.node_id, 1);
+        assert!(backup.files.contains(&"node-1-snapshot.json".to_string()));
+        assert!(backup.files.contains(&"node-1-commands.jsonl".to_string()));
+        assert_eq!(restored_state.next_apply, 2);
+        assert_eq!(restored_state.kv.stale_value("backup/key"), Some("value"));
+        assert_eq!(restored_state.kv.stale_value("backup/second"), Some("two"));
+    }
+
+    #[test]
+    fn restore_node_data_refuses_to_overwrite_without_force() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let restore_dir = tempfile::tempdir().unwrap();
+        let mut state = load_node_state(1, Some(source_dir.path())).unwrap();
+        state
+            .apply_decision(
+                0,
+                Command::Put {
+                    key: "backup/key".into(),
+                    value: "value".into(),
+                },
+            )
+            .unwrap();
+        backup_node_data(1, source_dir.path(), backup_dir.path()).unwrap();
+
+        fs::write(restore_dir.path().join("node-1-commands.jsonl"), "").unwrap();
+
+        assert!(restore_node_data(1, restore_dir.path(), backup_dir.path(), false).is_err());
+        assert!(restore_node_data(1, restore_dir.path(), backup_dir.path(), true).is_ok());
+    }
+
+    #[test]
+    fn force_restore_preserves_existing_data_when_backup_is_incomplete() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let restore_dir = tempfile::tempdir().unwrap();
+        let mut source = load_node_state(1, Some(source_dir.path())).unwrap();
+        source
+            .apply_decision(
+                0,
+                Command::Put {
+                    key: "value".into(),
+                    value: "from-backup".into(),
+                },
+            )
+            .unwrap();
+        backup_node_data(1, source_dir.path(), backup_dir.path()).unwrap();
+        fs::remove_file(backup_dir.path().join("node-1-commands.jsonl")).unwrap();
+
+        let mut existing = load_node_state(1, Some(restore_dir.path())).unwrap();
+        existing
+            .apply_decision(
+                0,
+                Command::Put {
+                    key: "value".into(),
+                    value: "existing".into(),
+                },
+            )
+            .unwrap();
+
+        assert!(restore_node_data(1, restore_dir.path(), backup_dir.path(), true).is_err());
+        let restored_existing = load_node_state(1, Some(restore_dir.path())).unwrap();
+        assert_eq!(restored_existing.kv.stale_value("value"), Some("existing"));
+    }
+
+    #[test]
+    fn failed_backup_preserves_previous_backup_bundle() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let restore_dir = tempfile::tempdir().unwrap();
+        let mut source = load_node_state(1, Some(source_dir.path())).unwrap();
+        source
+            .apply_decision(
+                0,
+                Command::Put {
+                    key: "value".into(),
+                    value: "previous-backup".into(),
+                },
+            )
+            .unwrap();
+        backup_node_data(1, source_dir.path(), backup_dir.path()).unwrap();
+        fs::write(
+            source_dir.path().join("node-1-commands.jsonl"),
+            "{not-json}\n{not-json}\n",
+        )
+        .unwrap();
+
+        assert!(backup_node_data(1, source_dir.path(), backup_dir.path()).is_err());
+        restore_node_data(1, restore_dir.path(), backup_dir.path(), false).unwrap();
+        let restored = load_node_state(1, Some(restore_dir.path())).unwrap();
+
+        assert_eq!(restored.kv.stale_value("value"), Some("previous-backup"));
     }
 
     #[test]

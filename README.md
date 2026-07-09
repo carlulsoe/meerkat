@@ -119,6 +119,8 @@ target/debug/meerkat-node cluster-join --cluster-config .data/cluster.json \
 target/debug/meerkat-node cluster-remove --cluster-config .data/cluster.json --id 4
 target/debug/meerkat-node cluster-set-leader --cluster-config .data/cluster.json --leader 2
 target/debug/meerkat-node cluster-reload --node http://127.0.0.1:7201 --cluster-token cluster-dev
+target/debug/meerkat-node backup-data --id 1 --data-dir .data/node1 --backup-dir .data/backups/node1
+target/debug/meerkat-node restore-data --id 1 --data-dir .data/node1 --backup-dir .data/backups/node1
 ```
 
 These commands atomically replace the manifest after validation and increment its membership generation. Nodes expose their active generation through `/health`, and `cluster-reload` lets a running node adopt a newer manifest from the path it booted with when the member IDs are unchanged. Reload rejects manifests older than the node's active generation and rejects member-set changes until consensus-level membership epochs and coordinated rolling reconfiguration are implemented.
@@ -126,6 +128,7 @@ These commands atomically replace the manifest after validation and increment it
 Lease-guarded writes require the current replicated lease holder and epoch to match the supplied guard. A failed lease guard does not mutate the target key and fails the surrounding transaction when used through `txn`.
 
 With `--data-dir`, each node writes checksummed JSONL command and recorder logs, periodically writes an atomic checksummed node snapshot, compacts the command log after successful snapshots, and restores from snapshot plus any remaining log tail on restart. Older raw JSON records are still accepted during replay for local upgrade compatibility.
+`backup-data` and `restore-data` are offline local maintenance commands for durable node files. Backups validate the source data by replaying the checksummed node state, copy only known node data files, and write a checked manifest with replay cursors. Restore refuses to overwrite existing node files unless `--force` is supplied, validates the manifest file list, restores files atomically, and replays the restored state before reporting success.
 
 ## Production Roadmap
 

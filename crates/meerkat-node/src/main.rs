@@ -7,10 +7,10 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use meerkat_kv::{Command, LeaseGuard, RequestId, TxnCommand};
 use meerkat_node::{
-    fetch_health, fetch_metrics, fetch_readiness, load_cluster_manifest, parse_peer,
-    read_cluster_manifest, read_stale, reload_cluster, serve, submit_to_any,
-    write_cluster_manifest, ClusterMember, NodeConfig, Placement, DEFAULT_MAX_CLIENT_REQUEST_BYTES,
-    DEFAULT_MAX_PEER_REQUEST_BYTES,
+    backup_node_data, fetch_health, fetch_metrics, fetch_readiness, load_cluster_manifest,
+    parse_peer, read_cluster_manifest, read_stale, reload_cluster, restore_node_data, serve,
+    submit_to_any, write_cluster_manifest, ClusterMember, NodeConfig, Placement,
+    DEFAULT_MAX_CLIENT_REQUEST_BYTES, DEFAULT_MAX_PEER_REQUEST_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -138,6 +138,24 @@ enum Commands {
     Metrics {
         #[arg(long)]
         node: String,
+    },
+    BackupData {
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        backup_dir: PathBuf,
+    },
+    RestoreData {
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        backup_dir: PathBuf,
+        #[arg(long)]
+        force: bool,
     },
     ClusterShow {
         #[arg(long)]
@@ -437,6 +455,29 @@ async fn main() -> Result<()> {
         }
         Commands::Metrics { node } => {
             print!("{}", fetch_metrics(&node).await?);
+            Ok(())
+        }
+        Commands::BackupData {
+            id,
+            data_dir,
+            backup_dir,
+        } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&backup_node_data(id, data_dir, backup_dir)?)?
+            );
+            Ok(())
+        }
+        Commands::RestoreData {
+            id,
+            data_dir,
+            backup_dir,
+            force,
+        } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&restore_node_data(id, data_dir, backup_dir, force)?)?
+            );
             Ok(())
         }
         Commands::ClusterShow { cluster_config } => {

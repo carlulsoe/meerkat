@@ -183,6 +183,13 @@ test "$("$BIN" stale-get --node http://127.0.0.1:7203 batch/b)" = 'Some("two")'
 kill "$PID1"
 wait "$PID1" 2>/dev/null || true
 test -s "$DATA_DIR/node1/node-1-snapshot.json"
+"$BIN" backup-data --id 1 --data-dir "$DATA_DIR/node1" --backup-dir "$LOG_DIR/node1-backup" | tee "$LOG_DIR/backup-node1.out"
+grep -q '"node_id": 1' "$LOG_DIR/backup-node1.out"
+grep -q '"node-1-snapshot.json"' "$LOG_DIR/backup-node1.out"
+rm -rf "$DATA_DIR/node1"
+"$BIN" restore-data --id 1 --data-dir "$DATA_DIR/node1" --backup-dir "$LOG_DIR/node1-backup" | tee "$LOG_DIR/restore-node1.out"
+grep -q '"node_id": 1' "$LOG_DIR/restore-node1.out"
+test -s "$DATA_DIR/node1/node-1-snapshot.json"
 rm -f "$DATA_DIR/node1/node-1-commands.jsonl"
 RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE1_KEY" --peer-signing-key "2=$NODE2_OLD_KEY" --peer-signing-key "2=$NODE2_KEY" --peer-signing-key "3=$NODE3_KEY" --data-dir "$DATA_DIR/node1" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node1-restart.log" 2>&1 &
 PID1="$!"
