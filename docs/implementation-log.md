@@ -22,6 +22,7 @@ Status:
   - [x] P3a: Peer-only decided-log catch-up batches and on-proposal catch-up.
 - [ ] P4: Snapshots, compaction, log garbage collection, and recovery hardening.
   - [x] P4a: Durable node snapshots and command-log compaction after snapshot install.
+  - [x] P4b: Checksummed durable snapshots and log frames with corruption detection.
 - [ ] P5: Transactional KV, lease API hardening, and serializability tests.
 - [ ] P6: Membership reconfiguration, bootstrap/join/remove flows, and placement hooks.
 - [ ] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
@@ -186,6 +187,34 @@ Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Accepted finding: deriving serde/equality traits for `KvState` unconditionally broke the `cfg(kani)` `SmallMap` build used by formal verification. Fixed by gating the new snapshot-only derives to non-Kani builds and rerunning `scripts/verify-formal.sh`.
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P4b: Checksummed Durable Frames
+
+Scope:
+
+- Added versioned durable envelopes for node snapshots, command-log records, and recorder-log records.
+- Stored the exact serialized payload string with a deterministic checksum so replay can detect silent byte corruption.
+- Kept backward-compatible replay for existing raw JSON command and recorder log records.
+- Treated malformed or corrupted complete log records as recovery errors while continuing to ignore syntactically incomplete torn final log records.
+- Added recovery tests for framed writes, legacy replay, corrupted non-final command log records, corrupted final command and recorder log records, corrupted snapshots, and torn final framed log records.
+- Documented checksummed snapshot/log replay behavior in the README.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Accepted finding: the first replay loop treated any final-line decode error as a torn write, so a complete final framed record with a checksum mismatch could be silently dropped. Fixed by ignoring only syntactically incomplete final JSON and adding command-log and record-log final corruption regressions.
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:

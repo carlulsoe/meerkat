@@ -23,10 +23,12 @@ use quepaxa_core::{
 };
 use rand::{rngs::OsRng, RngCore};
 use reqwest::Client;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tower_http::trace::TraceLayer;
 
+const DURABLE_FORMAT_VERSION: u32 = 1;
 const HIGHEST_PRIORITY: Priority = u64::MAX;
 const STEP_LIMIT: Step = 4 * 256;
 const DECISION_BATCH_LIMIT: usize = 256;
@@ -143,6 +145,20 @@ struct NodeSnapshot {
     decided: BTreeMap<Slot, Command>,
     applied_commands: BTreeMap<Slot, Command>,
     applied_results: BTreeMap<Slot, CommandResult>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DurableEnvelope {
+    version: u32,
+    checksum: u64,
+    payload: String,
+}
+
+#[derive(Debug, Serialize)]
+struct DurableEnvelopeRef<'a> {
+    version: u32,
+    checksum: u64,
+    payload: &'a str,
 }
 
 impl AppState {
@@ -773,8 +789,9 @@ impl NodeState {
                 .truncate(true)
                 .open(&temp_path)
                 .with_context(|| format!("open snapshot temp {}", temp_path.display()))?;
-            serde_json::to_writer(&mut file, &snapshot).context("encode node snapshot")?;
-            writeln!(file).with_context(|| format!("write snapshot {}", temp_path.display()))?;
+            let line = encode_durable_record(&snapshot).context("encode node snapshot")?;
+            writeln!(file, "{line}")
+                .with_context(|| format!("write snapshot {}", temp_path.display()))?;
             file.sync_all()
                 .with_context(|| format!("sync snapshot temp {}", temp_path.display()))?;
         }
@@ -804,7 +821,7 @@ impl NodeState {
                 .open(&temp_path)
                 .with_context(|| format!("open compacted command log {}", temp_path.display()))?;
             for (slot, command) in &self.decided {
-                let line = serde_json::to_string(&ApplyRequest {
+                let line = encode_durable_record(&ApplyRequest {
                     slot: *slot,
                     command: command.clone(),
                 })
@@ -846,7 +863,7 @@ impl NodeState {
             .append(true)
             .open(path)
             .with_context(|| format!("open command log {}", path.display()))?;
-        let line = serde_json::to_string(&ApplyRequest {
+        let line = encode_durable_record(&ApplyRequest {
             slot,
             command: command.clone(),
         })
@@ -869,7 +886,7 @@ impl NodeState {
             .append(true)
             .open(path)
             .with_context(|| format!("open record log {}", path.display()))?;
-        let line = serde_json::to_string(request).context("encode record log entry")?;
+        let line = encode_durable_record(request).context("encode record log entry")?;
         writeln!(file, "{line}").with_context(|| format!("write record log {}", path.display()))?;
         file.sync_data()
             .with_context(|| format!("sync record log {}", path.display()))?;
@@ -939,6 +956,48 @@ impl HedgePeerStats {
     }
 }
 
+fn encode_durable_record<T: Serialize>(payload: &T) -> Result<String> {
+    let payload = serde_json::to_string(payload).context("encode durable payload")?;
+    let envelope = DurableEnvelopeRef {
+        version: DURABLE_FORMAT_VERSION,
+        checksum: durable_checksum(payload.as_bytes()),
+        payload: &payload,
+    };
+    serde_json::to_string(&envelope).context("encode durable envelope")
+}
+
+fn decode_durable_record<T: DeserializeOwned>(raw: &str) -> Result<T> {
+    if let Ok(envelope) = serde_json::from_str::<DurableEnvelope>(raw) {
+        if envelope.version != DURABLE_FORMAT_VERSION {
+            bail!(
+                "unsupported durable record version {}; expected {}",
+                envelope.version,
+                DURABLE_FORMAT_VERSION
+            );
+        }
+        let checksum = durable_checksum(envelope.payload.as_bytes());
+        if checksum != envelope.checksum {
+            bail!(
+                "durable record checksum mismatch: got {}, expected {}",
+                checksum,
+                envelope.checksum
+            );
+        }
+        return serde_json::from_str(&envelope.payload).context("decode durable payload");
+    }
+
+    serde_json::from_str(raw).context("decode legacy durable record")
+}
+
+fn durable_checksum(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 fn load_node_state(id: NodeId, data_dir: Option<&FsPath>) -> Result<NodeState> {
     let snapshot_path = data_dir.map(|dir| dir.join(format!("node-{id}-snapshot.json")));
     let command_log_path = data_dir.map(|dir| dir.join(format!("node-{id}-commands.jsonl")));
@@ -964,9 +1023,9 @@ fn load_node_state(id: NodeId, data_dir: Option<&FsPath>) -> Result<NodeState> {
 
     if let Some(path) = &snapshot_path {
         if path.exists() {
-            let file = fs::File::open(path)
-                .with_context(|| format!("open snapshot {}", path.display()))?;
-            let snapshot: NodeSnapshot = serde_json::from_reader(file)
+            let raw = fs::read_to_string(path)
+                .with_context(|| format!("read snapshot {}", path.display()))?;
+            let snapshot: NodeSnapshot = decode_durable_record(raw.trim_end())
                 .with_context(|| format!("decode snapshot {}", path.display()))?;
             state.kv = snapshot.kv;
             state.decided = snapshot.decided;
@@ -996,9 +1055,9 @@ fn load_node_state(id: NodeId, data_dir: Option<&FsPath>) -> Result<NodeState> {
                 if line.trim().is_empty() {
                     continue;
                 }
-                let entry: RecordRequest = match serde_json::from_str(line) {
+                let entry: RecordRequest = match decode_durable_record(line) {
                     Ok(entry) => entry,
-                    Err(_) if index + 1 == lines.len() => break,
+                    Err(_) if index + 1 == lines.len() && is_torn_final_record(line) => break,
                     Err(error) => return Err(error).context("decode record log entry"),
                 };
                 state
@@ -1020,9 +1079,9 @@ fn load_node_state(id: NodeId, data_dir: Option<&FsPath>) -> Result<NodeState> {
                 if line.trim().is_empty() {
                     continue;
                 }
-                let entry: ApplyRequest = match serde_json::from_str(line) {
+                let entry: ApplyRequest = match decode_durable_record(line) {
                     Ok(entry) => entry,
-                    Err(_) if index + 1 == lines.len() => break,
+                    Err(_) if index + 1 == lines.len() && is_torn_final_record(line) => break,
                     Err(error) => return Err(error).context("decode command log entry"),
                 };
                 state.apply_decision(entry.slot, entry.command)?;
@@ -1045,6 +1104,10 @@ fn sync_parent_dir(path: &FsPath) -> Result<()> {
         .with_context(|| format!("open parent dir {}", parent.display()))?
         .sync_all()
         .with_context(|| format!("sync parent dir {}", parent.display()))
+}
+
+fn is_torn_final_record(raw: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(raw).is_err()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1974,6 +2037,12 @@ mod tests {
 
         assert_eq!(restored.kv.stale_value("persisted"), Some("yes"));
         assert_eq!(restored.next_apply, 1);
+
+        let command_log = fs::read_to_string(path.join("node-1-commands.jsonl")).unwrap();
+        let first_line = command_log.lines().next().unwrap();
+        let envelope: DurableEnvelope = serde_json::from_str(first_line).unwrap();
+        assert_eq!(envelope.version, DURABLE_FORMAT_VERSION);
+        assert!(envelope.payload.contains("persisted"));
     }
 
     #[test]
@@ -1998,6 +2067,9 @@ mod tests {
         let command_log_path = path.join("node-1-commands.jsonl");
 
         assert!(snapshot_path.exists());
+        let snapshot_envelope: DurableEnvelope =
+            serde_json::from_str(&fs::read_to_string(&snapshot_path).unwrap()).unwrap();
+        assert_eq!(snapshot_envelope.version, DURABLE_FORMAT_VERSION);
         assert_eq!(fs::read_to_string(&command_log_path).unwrap(), "");
 
         let restored = load_node_state(1, Some(path)).unwrap();
@@ -2053,6 +2125,99 @@ mod tests {
     }
 
     #[test]
+    fn legacy_command_log_records_still_replay() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let command_log = tempdir.path().join("node-1-commands.jsonl");
+        fs::write(
+            &command_log,
+            "{\"slot\":0,\"command\":{\"Put\":{\"key\":\"legacy\",\"value\":\"yes\"}}}\n",
+        )
+        .unwrap();
+
+        let restored = load_node_state(1, Some(tempdir.path())).unwrap();
+
+        assert_eq!(restored.kv.stale_value("legacy"), Some("yes"));
+        assert_eq!(restored.next_apply, 1);
+    }
+
+    #[test]
+    fn corrupted_non_final_command_log_record_fails_recovery() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let command_log = tempdir.path().join("node-1-commands.jsonl");
+        let first = encode_durable_record(&ApplyRequest {
+            slot: 0,
+            command: Command::Put {
+                key: "bad".into(),
+                value: "yes".into(),
+            },
+        })
+        .unwrap()
+        .replace("yes", "no");
+        let second = encode_durable_record(&ApplyRequest {
+            slot: 1,
+            command: Command::Put {
+                key: "after".into(),
+                value: "yes".into(),
+            },
+        })
+        .unwrap();
+        fs::write(&command_log, format!("{first}\n{second}\n")).unwrap();
+
+        let error = load_node_state(1, Some(tempdir.path())).unwrap_err();
+
+        assert!(error.to_string().contains("decode command log entry"));
+    }
+
+    #[test]
+    fn corrupted_final_command_log_record_fails_recovery() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let command_log = tempdir.path().join("node-1-commands.jsonl");
+        let record = encode_durable_record(&ApplyRequest {
+            slot: 0,
+            command: Command::Put {
+                key: "bad-final".into(),
+                value: "yes".into(),
+            },
+        })
+        .unwrap()
+        .replace("yes", "no");
+        fs::write(&command_log, format!("{record}\n")).unwrap();
+
+        let error = load_node_state(1, Some(tempdir.path())).unwrap_err();
+
+        assert!(error.to_string().contains("decode command log entry"));
+    }
+
+    #[test]
+    fn corrupted_snapshot_fails_recovery() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let snapshot = NodeSnapshot {
+            next_apply: 1,
+            next_propose: 1,
+            kv: KvState::default(),
+            decided: BTreeMap::new(),
+            applied_commands: BTreeMap::new(),
+            applied_results: BTreeMap::new(),
+        };
+        let mut envelope: DurableEnvelope =
+            serde_json::from_str(&encode_durable_record(&snapshot).unwrap()).unwrap();
+        envelope.payload = envelope
+            .payload
+            .replace("\"next_apply\":1", "\"next_apply\":2");
+        let raw = serde_json::to_string(&DurableEnvelopeRef {
+            version: envelope.version,
+            checksum: envelope.checksum,
+            payload: &envelope.payload,
+        })
+        .unwrap();
+        fs::write(tempdir.path().join("node-1-snapshot.json"), raw).unwrap();
+
+        let error = load_node_state(1, Some(tempdir.path())).unwrap_err();
+
+        assert!(error.to_string().contains("decode snapshot"));
+    }
+
+    #[test]
     fn persisted_record_log_replays_recorder_state() {
         let tempdir = tempfile::tempdir().unwrap();
         let path = tempdir.path();
@@ -2093,15 +2258,46 @@ mod tests {
     }
 
     #[test]
+    fn corrupted_final_record_log_record_fails_recovery() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let record_log = tempdir.path().join("node-1-records.jsonl");
+        let request = RecordRequest {
+            slot: 3,
+            step: FIRST_ROUND_STEP,
+            proposal: Proposal::new(
+                HIGHEST_PRIORITY,
+                1,
+                Command::Put {
+                    key: "bad-record".into(),
+                    value: "yes".into(),
+                },
+            ),
+        };
+        let record = encode_durable_record(&request)
+            .unwrap()
+            .replace("yes", "no");
+        fs::write(&record_log, format!("{record}\n")).unwrap();
+
+        let error = load_node_state(1, Some(tempdir.path())).unwrap_err();
+
+        assert!(error.to_string().contains("decode record log entry"));
+    }
+
+    #[test]
     fn recovery_ignores_truncated_final_log_lines() {
         let tempdir = tempfile::tempdir().unwrap();
         let command_log = tempdir.path().join("node-1-commands.jsonl");
+        let first = encode_durable_record(&ApplyRequest {
+            slot: 0,
+            command: Command::Put {
+                key: "ok".into(),
+                value: "yes".into(),
+            },
+        })
+        .unwrap();
         fs::write(
             &command_log,
-            concat!(
-                "{\"slot\":0,\"command\":{\"Put\":{\"key\":\"ok\",\"value\":\"yes\"}}}\n",
-                "{\"slot\":1,\"command\""
-            ),
+            format!("{first}\n{{\"version\":1,\"checksum\":1,\"payload\":\""),
         )
         .unwrap();
 

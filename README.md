@@ -69,7 +69,7 @@ target/debug/meerkat-node stale-get --node http://127.0.0.1:7201 alpha
 Peer URLs must use HTTPS unless they are loopback HTTP URLs for local development.
 Token comparison is constant-time, but the token scheme is still a development mechanism rather than full production identity.
 
-With `--data-dir`, each node writes JSONL command and recorder logs, periodically writes an atomic node snapshot, compacts the command log after successful snapshots, and restores from snapshot plus any remaining log tail on restart.
+With `--data-dir`, each node writes checksummed JSONL command and recorder logs, periodically writes an atomic checksummed node snapshot, compacts the command log after successful snapshots, and restores from snapshot plus any remaining log tail on restart. Older raw JSON records are still accepted during replay for local upgrade compatibility.
 
 ## Production Roadmap
 
