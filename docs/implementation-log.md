@@ -28,6 +28,7 @@ Status:
   - [x] P5b: Lease inspection and lease-guarded KV writes with rollback semantics.
   - [x] P5c: Model-based serializability coverage for KV, leases, transactions, and request IDs.
 - [ ] P6: Membership reconfiguration, bootstrap/join/remove flows, and placement hooks.
+  - [x] P6a: Static cluster manifest bootstrap with placement metadata.
 - [ ] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
 - [ ] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
 - [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
@@ -299,6 +300,32 @@ Proof:
 - `cargo test`
 - `scripts/live-test.sh`
 - `scripts/verify-formal.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P6a: Static Cluster Manifest Bootstrap
+
+Scope:
+
+- Added a JSON cluster manifest for static membership bootstrap, including an optional fast-path leader and per-member placement metadata.
+- Added manifest validation for non-empty membership, local-node membership, unique member IDs, leader membership, peer URL policy, and non-empty placement labels.
+- Added `meerkat-node serve --cluster-config PATH` while retaining the existing repeated `--peer id=url` development path and rejecting mixed configuration sources.
+- Kept client and cluster tokens outside the manifest so bootstrap metadata is separate from credentials.
+- Updated the live test and README manual cluster flow to boot nodes from a shared manifest.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
 
 Review:
 

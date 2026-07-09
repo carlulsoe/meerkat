@@ -2,10 +2,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use meerkat_kv::{Command, LeaseGuard, RequestId, TxnCommand};
-use meerkat_node::{fetch_health, parse_peer, read_stale, serve, submit_to_any, NodeConfig};
+use meerkat_node::{
+    fetch_health, load_cluster_manifest, parse_peer, read_stale, serve, submit_to_any, NodeConfig,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "meerkat-node")]
@@ -36,7 +38,9 @@ enum Commands {
         client_token: String,
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        #[arg(long = "peer", required = true)]
+        #[arg(long)]
+        cluster_config: Option<PathBuf>,
+        #[arg(long = "peer")]
         peers: Vec<String>,
     },
     Put {
@@ -130,16 +134,30 @@ async fn main() -> Result<()> {
             cluster_token,
             client_token,
             data_dir,
+            cluster_config,
             peers,
         } => {
-            let peers = peers
+            let cli_peers = peers
                 .iter()
                 .map(|peer| parse_peer(peer))
                 .collect::<Result<Vec<_>>>()?;
+            let (manifest_leader, manifest_peers) = if let Some(path) = cluster_config {
+                load_cluster_manifest(path, id)?
+            } else {
+                (None, Vec::new())
+            };
+            if !cli_peers.is_empty() && !manifest_peers.is_empty() {
+                bail!("use either --cluster-config or --peer entries, not both");
+            }
+            let peers = if manifest_peers.is_empty() {
+                cli_peers
+            } else {
+                manifest_peers
+            };
             serve(
                 NodeConfig {
                     id,
-                    leader,
+                    leader: leader.or(manifest_leader),
                     hedge_delay,
                     cluster_token,
                     client_token,

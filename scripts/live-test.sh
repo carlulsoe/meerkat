@@ -26,20 +26,38 @@ cargo build -p meerkat-node
 CLUSTER_TOKEN="cluster-$(date +%s)-$$"
 CLIENT_TOKEN="client-$(date +%s)-$$"
 export MEERKAT_CLIENT_TOKEN="$CLIENT_TOKEN"
+CLUSTER_CONFIG="$LOG_DIR/cluster.json"
 
-PEERS=(
-  --peer 1=http://127.0.0.1:7201
-  --peer 2=http://127.0.0.1:7202
-  --peer 3=http://127.0.0.1:7203
-)
+cat >"$CLUSTER_CONFIG" <<JSON
+{
+  "leader": 1,
+  "members": [
+    {
+      "id": 1,
+      "url": "http://127.0.0.1:7201",
+      "placement": { "region": "local", "zone": "a" }
+    },
+    {
+      "id": 2,
+      "url": "http://127.0.0.1:7202",
+      "placement": { "region": "local", "zone": "b" }
+    },
+    {
+      "id": 3,
+      "url": "http://127.0.0.1:7203",
+      "placement": { "region": "local", "zone": "c" }
+    }
+  ]
+}
+JSON
 
-RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --leader 1 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node1" "${PEERS[@]}" >"$LOG_DIR/node1.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node1" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node1.log" 2>&1 &
 PID1="$!"
 PIDS="$PID1"
-RUST_LOG=warn "$BIN" serve --id 2 --bind 127.0.0.1:7202 --leader 1 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node2" "${PEERS[@]}" >"$LOG_DIR/node2.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 2 --bind 127.0.0.1:7202 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node2" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node2.log" 2>&1 &
 PID2="$!"
 PIDS="$PIDS $PID2"
-RUST_LOG=warn "$BIN" serve --id 3 --bind 127.0.0.1:7203 --leader 1 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node3" "${PEERS[@]}" >"$LOG_DIR/node3.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 3 --bind 127.0.0.1:7203 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node3" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node3.log" 2>&1 &
 PID3="$!"
 PIDS="$PIDS $PID3"
 
@@ -91,7 +109,7 @@ kill "$PID1"
 wait "$PID1" 2>/dev/null || true
 test -s "$DATA_DIR/node1/node-1-snapshot.json"
 rm -f "$DATA_DIR/node1/node-1-commands.jsonl"
-RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --leader 1 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node1" "${PEERS[@]}" >"$LOG_DIR/node1-restart.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node1" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node1-restart.log" 2>&1 &
 PID1="$!"
 PIDS="$PID1 $PID2 $PID3"
 for _ in $(seq 1 100); do
@@ -132,7 +150,7 @@ wait "$PID1" 2>/dev/null || true
 "$BIN" get --node http://127.0.0.1:7202 gamma | tee "$LOG_DIR/get-leaderless.out"
 grep -q '"leaderless"' "$LOG_DIR/get-leaderless.out"
 
-RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --leader 1 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node1" "${PEERS[@]}" >"$LOG_DIR/node1-second-restart.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node1" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node1-second-restart.log" 2>&1 &
 PID1="$!"
 PIDS="$PID1 $PID2 $PID3"
 for _ in $(seq 1 100); do

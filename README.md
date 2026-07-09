@@ -24,6 +24,7 @@ The implemented core follows the concrete QuePaxa shape from the paper:
 - client writes are wrapped in replicated request IDs; retrying or hedging the same request ID returns the original state-machine result without reapplying side effects.
 - client and server-side hedging use a 25ms delayed-activation schedule by default. `--hedge-delay-ms` changes the delay, and `--hedge-delay-ms 0` activates all hedges at once. A node that receives `/command` starts from leader, local, then configured-peer order through a peer-only `/command/local` endpoint, then adapts later schedules from observed proposer latency and failures. This is intentionally paired with request IDs so duplicate proposals are safe.
 - nodes expose peer-only decided-log batches through `/decisions/{from}` and perform best-effort catch-up from peers before proposing, allowing a restarted node to pull missed applied or pending decisions.
+- nodes can bootstrap from a shared cluster manifest with static membership, a configured fast-path leader, and placement metadata for future policy hooks. Secrets stay outside the manifest and are still supplied through CLI flags or environment variables.
 
 ## Run A Local Cluster
 
@@ -37,18 +38,41 @@ Start three nodes manually:
 
 ```bash
 export MEERKAT_CLIENT_TOKEN=client-dev
+mkdir -p .data
+cat >.data/cluster.json <<'JSON'
+{
+  "leader": 1,
+  "members": [
+    {
+      "id": 1,
+      "url": "http://127.0.0.1:7201",
+      "placement": { "region": "local", "zone": "a" }
+    },
+    {
+      "id": 2,
+      "url": "http://127.0.0.1:7202",
+      "placement": { "region": "local", "zone": "b" }
+    },
+    {
+      "id": 3,
+      "url": "http://127.0.0.1:7203",
+      "placement": { "region": "local", "zone": "c" }
+    }
+  ]
+}
+JSON
 
-target/debug/meerkat-node serve --id 1 --bind 127.0.0.1:7201 --leader 1 \
+target/debug/meerkat-node serve --id 1 --bind 127.0.0.1:7201 \
   --cluster-token cluster-dev --client-token "$MEERKAT_CLIENT_TOKEN" --data-dir .data/node1 \
-  --peer 1=http://127.0.0.1:7201 --peer 2=http://127.0.0.1:7202 --peer 3=http://127.0.0.1:7203
+  --cluster-config .data/cluster.json
 
-target/debug/meerkat-node serve --id 2 --bind 127.0.0.1:7202 --leader 1 \
+target/debug/meerkat-node serve --id 2 --bind 127.0.0.1:7202 \
   --cluster-token cluster-dev --client-token "$MEERKAT_CLIENT_TOKEN" --data-dir .data/node2 \
-  --peer 1=http://127.0.0.1:7201 --peer 2=http://127.0.0.1:7202 --peer 3=http://127.0.0.1:7203
+  --cluster-config .data/cluster.json
 
-target/debug/meerkat-node serve --id 3 --bind 127.0.0.1:7203 --leader 1 \
+target/debug/meerkat-node serve --id 3 --bind 127.0.0.1:7203 \
   --cluster-token cluster-dev --client-token "$MEERKAT_CLIENT_TOKEN" --data-dir .data/node3 \
-  --peer 1=http://127.0.0.1:7201 --peer 2=http://127.0.0.1:7202 --peer 3=http://127.0.0.1:7203
+  --cluster-config .data/cluster.json
 ```
 
 Use the client:
@@ -70,6 +94,7 @@ target/debug/meerkat-node stale-get --node http://127.0.0.1:7201 alpha
 ```
 
 `--cluster-token` authenticates peer-only recorder, apply, local-command, and decision catch-up RPCs. `--client-token` authenticates client commands and stale reads. Keep them distinct.
+`--cluster-config` points at the shared static membership manifest. The manifest leader is used unless `--leader` is supplied as an override. The older repeated `--peer id=url` form is still supported for development, but it cannot be mixed with `--cluster-config`.
 Peer URLs must use HTTPS unless they are loopback HTTP URLs for local development.
 Token comparison is constant-time, but the token scheme is still a development mechanism rather than full production identity.
 
@@ -81,11 +106,12 @@ With `--data-dir`, each node writes checksummed JSONL command and recorder logs,
 
 Each milestone must update `docs/implementation-log.md`, pass `cargo fmt --check`, `cargo test`, `scripts/live-test.sh`, run `autoreview`, and land in a commit before the next milestone starts.
 
-P1. Protocol completeness: replace deterministic placeholder priorities with production randomness, implement proposer hedging schedules, and add adaptive leader/hedging optimization.
-P2. Replicated log service: add background catch-up, anti-entropy, durable learned-decision exchange, pipelining, automatic batching, and lag-aware reads.
-P3. Storage lifecycle: add snapshots, compaction, log garbage collection, crash-recovery invariants, and corruption handling.
-P4. Application layer: extend KV and leases into a transactional, serializable application with explicit API contracts and compatibility tests.
-P5. Cluster operations: add membership reconfiguration, bootstrap/join/remove workflows, placement policy hooks, and rolling upgrade rules.
-P6. Production security and transport: add real node identity, TLS/mTLS provisioning, key rotation, authorization boundaries, and hardened request limits.
-P7. Observability and operations: add metrics, tracing, health/readiness semantics, admin tooling, backups, restore drills, and failure-mode runbooks.
-P8. Verification and validation: extend deterministic simulation, property tests, Kani harnesses, and a higher-level protocol model so safety and recovery properties are checked before production release.
+P1. Production QuePaxa priorities and hedging scheduler.
+P2. Adaptive leader and hedging optimization.
+P3. Durable replicated log catch-up, anti-entropy, pipelining, and automatic batching.
+P4. Snapshots, compaction, log garbage collection, and recovery hardening.
+P5. Transactional KV, lease API hardening, and serializability tests.
+P6. Membership reconfiguration, bootstrap/join/remove flows, and placement hooks.
+P7. Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
+P8. Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
+P9. Higher-level protocol model, expanded simulation/property tests, and production verification report.

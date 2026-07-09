@@ -41,6 +41,27 @@ pub struct Peer {
     pub url: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Placement {
+    pub region: Option<String>,
+    pub zone: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ClusterMember {
+    pub id: NodeId,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ClusterManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader: Option<NodeId>,
+    pub members: Vec<ClusterMember>,
+}
+
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
     pub id: NodeId,
@@ -1130,6 +1151,65 @@ pub fn parse_peer(raw: &str) -> Result<Peer> {
     })
 }
 
+pub fn load_cluster_manifest(
+    path: impl AsRef<FsPath>,
+    local_id: NodeId,
+) -> Result<(Option<NodeId>, Vec<Peer>)> {
+    let path = path.as_ref();
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("read cluster manifest {}", path.display()))?;
+    let manifest = serde_json::from_str::<ClusterManifest>(&raw)
+        .with_context(|| format!("parse cluster manifest {}", path.display()))?;
+    let peers = manifest.peers_for_node(local_id)?;
+    Ok((manifest.leader, peers))
+}
+
+impl ClusterManifest {
+    pub fn peers_for_node(&self, local_id: NodeId) -> Result<Vec<Peer>> {
+        if self.members.is_empty() {
+            bail!("cluster manifest needs at least one member");
+        }
+        if !self.members.iter().any(|member| member.id == local_id) {
+            bail!("cluster manifest must include this node id {local_id}");
+        }
+        if let Some(leader) = self.leader {
+            if !self.members.iter().any(|member| member.id == leader) {
+                bail!("cluster manifest leader {leader} is not a member");
+            }
+        }
+
+        let mut member_ids = HashSet::with_capacity(self.members.len());
+        let mut peers = Vec::with_capacity(self.members.len());
+        for member in &self.members {
+            if !member_ids.insert(member.id) {
+                bail!("duplicate cluster member id {}", member.id);
+            }
+            validate_peer_url(&member.url)?;
+            validate_placement(member)?;
+            peers.push(Peer {
+                id: member.id,
+                url: member.url.trim_end_matches('/').to_string(),
+            });
+        }
+        Ok(peers)
+    }
+}
+
+fn validate_placement(member: &ClusterMember) -> Result<()> {
+    if let Some(placement) = &member.placement {
+        validate_placement_label(member.id, "region", placement.region.as_deref())?;
+        validate_placement_label(member.id, "zone", placement.zone.as_deref())?;
+    }
+    Ok(())
+}
+
+fn validate_placement_label(id: NodeId, field: &str, value: Option<&str>) -> Result<()> {
+    if value.is_some_and(|value| value.trim().is_empty()) {
+        bail!("cluster member {id} placement {field} must be non-empty when set");
+    }
+    Ok(())
+}
+
 fn validate_peer_url(raw: &str) -> Result<()> {
     let url = reqwest::Url::parse(raw).with_context(|| format!("parse peer URL {raw}"))?;
     match url.scheme() {
@@ -1581,6 +1661,79 @@ mod tests {
         });
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn cluster_manifest_loads_members_and_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cluster.json");
+        fs::write(
+            &path,
+            r#"{
+  "leader": 1,
+  "members": [
+    {
+      "id": 1,
+      "url": "http://127.0.0.1:7201/",
+      "placement": { "region": "local", "zone": "a" }
+    },
+    {
+      "id": 2,
+      "url": "http://127.0.0.1:7202",
+      "placement": { "region": "local", "zone": "b" }
+    }
+  ]
+}"#,
+        )
+        .unwrap();
+
+        let (leader, peers) = load_cluster_manifest(&path, 2).unwrap();
+
+        assert_eq!(leader, Some(1));
+        assert_eq!(
+            peers,
+            vec![
+                Peer {
+                    id: 1,
+                    url: "http://127.0.0.1:7201".into(),
+                },
+                Peer {
+                    id: 2,
+                    url: "http://127.0.0.1:7202".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn cluster_manifest_rejects_unknown_leader() {
+        let manifest = ClusterManifest {
+            leader: Some(2),
+            members: vec![ClusterMember {
+                id: 1,
+                url: "http://127.0.0.1:7201".into(),
+                placement: None,
+            }],
+        };
+
+        assert!(manifest.peers_for_node(1).is_err());
+    }
+
+    #[test]
+    fn cluster_manifest_rejects_empty_placement_labels() {
+        let manifest = ClusterManifest {
+            leader: Some(1),
+            members: vec![ClusterMember {
+                id: 1,
+                url: "http://127.0.0.1:7201".into(),
+                placement: Some(Placement {
+                    region: Some(" ".into()),
+                    zone: Some("a".into()),
+                }),
+            }],
+        };
+
+        assert!(manifest.peers_for_node(1).is_err());
     }
 
     #[test]
