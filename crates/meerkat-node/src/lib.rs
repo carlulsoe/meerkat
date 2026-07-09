@@ -47,6 +47,7 @@ const PEER_SIGNATURE_WINDOW: Duration = Duration::from_secs(5 * 60);
 const PEER_REQUEST_HEADROOM_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_CLIENT_REQUEST_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_MAX_PEER_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_CATCH_UP_INTERVAL_MS: u64 = 1_000;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Peer {
@@ -83,6 +84,7 @@ pub struct NodeConfig {
     pub leader: Option<NodeId>,
     pub cluster_generation: u64,
     pub hedge_delay: Duration,
+    pub catch_up_interval: Duration,
     pub cluster_token: String,
     pub client_token: String,
     pub node_signing_key: String,
@@ -2077,6 +2079,8 @@ pub async fn serve(
     tls_config: Option<NodeTlsConfig>,
 ) -> Result<()> {
     let state = AppState::new(config)?;
+    let catch_up_interval = state.config().catch_up_interval;
+    spawn_anti_entropy_loop(state.clone(), catch_up_interval);
     let router = state.router();
 
     if let Some(tls_config) = tls_config {
@@ -2110,6 +2114,24 @@ fn spawn_axum_server_shutdown(handle: axum_server::Handle<SocketAddr>) {
         shutdown_signal().await;
         handle.graceful_shutdown(Some(Duration::from_secs(10)));
     });
+}
+
+fn spawn_anti_entropy_loop(
+    state: AppState,
+    interval: Duration,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if interval.is_zero() {
+        return None;
+    }
+    Some(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        loop {
+            ticker.tick().await;
+            if let Err(error) = state.catch_up_from_peers().await {
+                tracing::warn!(%error, "background catch-up failed");
+            }
+        }
+    }))
 }
 
 fn build_server_tls_config(
@@ -3144,6 +3166,7 @@ mod tests {
             leader: Some(1),
             cluster_generation: 0,
             hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             node_signing_key: "node-1-key".into(),
@@ -3204,6 +3227,7 @@ mod tests {
             leader: Some(1),
             cluster_generation: 0,
             hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
             cluster_token: "test".into(),
             client_token: "client".into(),
             node_signing_key: "node-1-key".into(),
@@ -3328,6 +3352,7 @@ mod tests {
             leader: Some(1),
             cluster_generation: 0,
             hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
             cluster_token: " ".into(),
             client_token: "client".into(),
             node_signing_key: String::new(),
@@ -3353,6 +3378,7 @@ mod tests {
             leader: Some(1),
             cluster_generation: 0,
             hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             node_signing_key: String::new(),
@@ -3378,6 +3404,7 @@ mod tests {
             leader: Some(1),
             cluster_generation: 0,
             hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             node_signing_key: String::new(),
@@ -3403,6 +3430,7 @@ mod tests {
             leader: Some(1),
             cluster_generation: 0,
             hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             node_signing_key: String::new(),
@@ -3574,6 +3602,7 @@ mod tests {
             leader: Some(1),
             cluster_generation: 0,
             hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             node_signing_key: String::new(),
@@ -3859,6 +3888,7 @@ mod tests {
             leader: Some(1),
             cluster_generation: 1,
             hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             node_signing_key: "node-1-key".into(),
@@ -3945,6 +3975,7 @@ mod tests {
             leader: Some(1),
             cluster_generation: 2,
             hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             node_signing_key: String::new(),
@@ -4001,6 +4032,7 @@ mod tests {
             leader: Some(1),
             cluster_generation: 1,
             hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             node_signing_key: "node-1-key".into(),
@@ -4076,6 +4108,7 @@ mod tests {
             leader: Some(1),
             cluster_generation: 1,
             hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             node_signing_key: "node-1-key".into(),
@@ -4144,6 +4177,7 @@ mod tests {
             leader: Some(1),
             cluster_generation: 1,
             hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             node_signing_key: "node-1-key".into(),
@@ -4400,6 +4434,7 @@ mod tests {
             leader: Some(1),
             cluster_generation: 11,
             hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             node_signing_key: "node-1-key".into(),
@@ -4448,6 +4483,7 @@ mod tests {
             leader: Some(1),
             cluster_generation: 11,
             hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             node_signing_key: "node-2-key".into(),
@@ -4479,6 +4515,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn background_anti_entropy_catches_up_without_proposal() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source_url = format!("http://{}", listener.local_addr().unwrap());
+        let peer_url = "http://127.0.0.1:1".to_string();
+        let source = AppState::new(NodeConfig {
+            id: 1,
+            leader: Some(1),
+            cluster_generation: 13,
+            hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            node_signing_key: "node-1-key".into(),
+            peer_signing_keys: signing_keys(&[(2, "node-2-key")]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
+            data_dir: None,
+            cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
+            peers: vec![
+                Peer {
+                    id: 1,
+                    url: source_url.clone(),
+                },
+                Peer {
+                    id: 2,
+                    url: peer_url.clone(),
+                },
+            ],
+        })
+        .unwrap();
+        {
+            let mut state = source.inner.lock().await;
+            state
+                .apply_decision(
+                    0,
+                    Command::Put {
+                        key: "background".into(),
+                        value: "caught-up".into(),
+                    },
+                )
+                .unwrap();
+        }
+
+        let server = {
+            let source = source.clone();
+            tokio::spawn(async move {
+                axum::serve(listener, source.router()).await.unwrap();
+            })
+        };
+
+        let lagging = AppState::new(NodeConfig {
+            id: 2,
+            leader: Some(1),
+            cluster_generation: 13,
+            hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            node_signing_key: "node-2-key".into(),
+            peer_signing_keys: signing_keys(&[(1, "node-1-key")]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
+            data_dir: None,
+            cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
+            peers: vec![
+                Peer {
+                    id: 1,
+                    url: source_url,
+                },
+                Peer {
+                    id: 2,
+                    url: peer_url,
+                },
+            ],
+        })
+        .unwrap();
+
+        let anti_entropy = spawn_anti_entropy_loop(lagging.clone(), Duration::from_millis(10))
+            .expect("non-zero catch-up interval spawns a task");
+        for _ in 0..100 {
+            if lagging.next_apply().await >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        anti_entropy.abort();
+
+        let state = lagging.inner.lock().await;
+        assert_eq!(state.next_apply, 1);
+        assert_eq!(state.kv.stale_value("background"), Some("caught-up"));
+        drop(state);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn catch_up_from_peers_does_not_wait_for_non_quorum_slow_peer() {
         let source_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let source_url = format!("http://{}", source_listener.local_addr().unwrap());
@@ -4490,6 +4623,7 @@ mod tests {
             leader: Some(1),
             cluster_generation: 12,
             hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             node_signing_key: "node-1-key".into(),
@@ -4543,6 +4677,7 @@ mod tests {
             leader: Some(1),
             cluster_generation: 12,
             hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
             cluster_token: "cluster".into(),
             client_token: "client".into(),
             node_signing_key: "node-2-key".into(),

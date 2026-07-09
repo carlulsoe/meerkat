@@ -16,6 +16,7 @@ This runbook describes the operational path supported by the current implementat
 - Use `/metrics` for Prometheus-style scrape data covering peer count, quorum size, log cursors, snapshot progress, durability mode, and adaptive hedging observations.
 - Use `cluster-status` for a full manifest-wide JSON report without failing the shell command.
 - Use `cluster-doctor` in automation when a non-operational cluster must fail the deployment or recovery step.
+- Use `--catch-up-interval-ms` to tune periodic anti-entropy catch-up. The default is 1000ms; `0` disables the background loop but leaves pre-proposal catch-up enabled.
 
 ## Tracing And Logs
 

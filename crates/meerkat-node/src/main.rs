@@ -11,7 +11,8 @@ use meerkat_node::{
     fetch_readiness_with_tls, force_remote_snapshot_with_tls, load_cluster_manifest, parse_peer,
     read_cluster_manifest, read_stale_with_tls, reload_cluster_with_tls, restore_node_data, serve,
     submit_to_any_with_tls, write_cluster_manifest, ClusterMember, NodeConfig, NodeTlsConfig,
-    OutboundTlsConfig, Placement, DEFAULT_MAX_CLIENT_REQUEST_BYTES, DEFAULT_MAX_PEER_REQUEST_BYTES,
+    OutboundTlsConfig, Placement, DEFAULT_CATCH_UP_INTERVAL_MS, DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+    DEFAULT_MAX_PEER_REQUEST_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -63,6 +64,12 @@ enum Commands {
             default_value_t = DEFAULT_MAX_PEER_REQUEST_BYTES
         )]
         max_peer_request_bytes: usize,
+        #[arg(
+            long,
+            env = "MEERKAT_CATCH_UP_INTERVAL_MS",
+            default_value_t = DEFAULT_CATCH_UP_INTERVAL_MS
+        )]
+        catch_up_interval_ms: u64,
         #[arg(long)]
         data_dir: Option<PathBuf>,
         #[arg(long)]
@@ -251,6 +258,7 @@ async fn main() -> Result<()> {
             peer_signing_keys,
             max_client_request_bytes,
             max_peer_request_bytes,
+            catch_up_interval_ms,
             data_dir,
             tls_cert,
             tls_key,
@@ -284,6 +292,7 @@ async fn main() -> Result<()> {
                     leader: leader.or(manifest_leader),
                     cluster_generation,
                     hedge_delay,
+                    catch_up_interval: Duration::from_millis(catch_up_interval_ms),
                     cluster_token,
                     client_token,
                     node_signing_key,

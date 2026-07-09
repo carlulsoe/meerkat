@@ -20,6 +20,7 @@ Status:
   - [x] P2a: In-memory adaptive server-side hedge ordering from observed proposer outcomes.
 - [ ] P3: Durable replicated log catch-up, anti-entropy, pipelining, and automatic batching.
   - [x] P3a: Peer-only decided-log catch-up batches and on-proposal catch-up.
+  - [x] P3b: Background anti-entropy catch-up loop.
 - [ ] P4: Snapshots, compaction, log garbage collection, and recovery hardening.
   - [x] P4a: Durable node snapshots and command-log compaction after snapshot install.
   - [x] P4b: Checksummed durable snapshots and log frames with corruption detection.
@@ -177,6 +178,33 @@ Review:
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Accepted finding: catch-up originally fetched only one bounded batch, so a node lagging by more than the batch size plus proposal-attempt limit could reject valid writes before reaching a free slot. Fixed by draining catch-up batches until `next_apply` stops advancing and adding a multi-batch regression test.
 - Accepted finding: catch-up waited for every remote peer even though peer errors were ignored, putting a slow or down non-quorum peer on the write critical path. Fixed by stopping each catch-up batch after enough successful remote responses for the local quorum context and adding a slow-peer regression test.
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P3b: Background Anti-Entropy Catch-Up
+
+Scope:
+
+- Added `catch_up_interval` to node runtime configuration and `--catch-up-interval-ms` / `MEERKAT_CATCH_UP_INTERVAL_MS` on `serve`.
+- Spawned a background anti-entropy loop from `serve` that periodically drains peer decision batches using the existing quorum-bounded catch-up path.
+- Preserved proposal-time catch-up and allowed `--catch-up-interval-ms 0` to disable only the background loop.
+- Added focused coverage proving a lagging node catches up from the background task without directly invoking proposal-time catch-up.
+- Extended the live test so a restarted node that missed a write serves the missed value through `stale-get` before any proposing read/write is sent to that node.
+- Documented the background catch-up behavior and tuning knob in the README and operations runbook.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:

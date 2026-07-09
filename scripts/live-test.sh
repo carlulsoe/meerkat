@@ -134,13 +134,13 @@ if grep -q '"id": 4' "$LOG_DIR/cluster-show.out"; then
   exit 1
 fi
 
-RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE1_KEY" --peer-signing-key "2=$NODE2_OLD_KEY" --peer-signing-key "2=$NODE2_KEY" --peer-signing-key "3=$NODE3_KEY" --peer-signing-key "4=$NODE4_KEY" --data-dir "$DATA_DIR/node1" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node1.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE1_KEY" --peer-signing-key "2=$NODE2_OLD_KEY" --peer-signing-key "2=$NODE2_KEY" --peer-signing-key "3=$NODE3_KEY" --peer-signing-key "4=$NODE4_KEY" --catch-up-interval-ms 100 --data-dir "$DATA_DIR/node1" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node1.log" 2>&1 &
 PID1="$!"
 PIDS="$PID1"
-RUST_LOG=warn "$BIN" serve --id 2 --bind 127.0.0.1:7202 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE2_KEY" --peer-signing-key "1=$NODE1_KEY" --peer-signing-key "3=$NODE3_KEY" --peer-signing-key "4=$NODE4_KEY" --data-dir "$DATA_DIR/node2" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node2.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 2 --bind 127.0.0.1:7202 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE2_KEY" --peer-signing-key "1=$NODE1_KEY" --peer-signing-key "3=$NODE3_KEY" --peer-signing-key "4=$NODE4_KEY" --catch-up-interval-ms 100 --data-dir "$DATA_DIR/node2" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node2.log" 2>&1 &
 PID2="$!"
 PIDS="$PIDS $PID2"
-RUST_LOG=warn "$BIN" serve --id 3 --bind 127.0.0.1:7203 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE3_KEY" --peer-signing-key "1=$NODE1_KEY" --peer-signing-key "2=$NODE2_KEY" --peer-signing-key "4=$NODE4_KEY" --data-dir "$DATA_DIR/node3" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node3.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 3 --bind 127.0.0.1:7203 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE3_KEY" --peer-signing-key "1=$NODE1_KEY" --peer-signing-key "2=$NODE2_KEY" --peer-signing-key "4=$NODE4_KEY" --catch-up-interval-ms 100 --data-dir "$DATA_DIR/node3" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node3.log" 2>&1 &
 PID3="$!"
 PIDS="$PIDS $PID3"
 
@@ -172,7 +172,7 @@ grep -q '"operational": true' "$LOG_DIR/cluster-status.out"
 "$BIN" cluster-doctor --cluster-config "$CLUSTER_CONFIG" | tee "$LOG_DIR/cluster-doctor.out" >/dev/null
 grep -q '"operational": true' "$LOG_DIR/cluster-doctor.out"
 "$BIN" cluster-join --cluster-config "$CLUSTER_CONFIG" --id 4 --url http://127.0.0.1:7204 --region local --zone d >"$LOG_DIR/cluster-live-join-4.out"
-RUST_LOG=warn "$BIN" serve --id 4 --bind 127.0.0.1:7204 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE4_KEY" --peer-signing-key "1=$NODE1_KEY" --peer-signing-key "2=$NODE2_KEY" --peer-signing-key "3=$NODE3_KEY" --data-dir "$DATA_DIR/node4" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node4.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 4 --bind 127.0.0.1:7204 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE4_KEY" --peer-signing-key "1=$NODE1_KEY" --peer-signing-key "2=$NODE2_KEY" --peer-signing-key "3=$NODE3_KEY" --catch-up-interval-ms 100 --data-dir "$DATA_DIR/node4" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node4.log" 2>&1 &
 PID4="$!"
 PIDS="$PIDS $PID4"
 for _ in $(seq 1 100); do
@@ -289,7 +289,7 @@ rm -rf "$DATA_DIR/node1"
 grep -q '"node_id": 1' "$LOG_DIR/restore-node1.out"
 test -s "$DATA_DIR/node1/node-1-snapshot.json"
 rm -f "$DATA_DIR/node1/node-1-commands.jsonl"
-RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE1_KEY" --peer-signing-key "2=$NODE2_OLD_KEY" --peer-signing-key "2=$NODE2_KEY" --peer-signing-key "3=$NODE3_KEY" --data-dir "$DATA_DIR/node1" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node1-restart.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE1_KEY" --peer-signing-key "2=$NODE2_OLD_KEY" --peer-signing-key "2=$NODE2_KEY" --peer-signing-key "3=$NODE3_KEY" --catch-up-interval-ms 100 --data-dir "$DATA_DIR/node1" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node1-restart.log" 2>&1 &
 PID1="$!"
 PIDS="$PID1 $PID2 $PID3"
 for _ in $(seq 1 100); do
@@ -330,7 +330,7 @@ wait "$PID1" 2>/dev/null || true
 "$BIN" get --node http://127.0.0.1:7202 gamma | tee "$LOG_DIR/get-leaderless.out"
 grep -q '"leaderless"' "$LOG_DIR/get-leaderless.out"
 
-RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE1_KEY" --peer-signing-key "2=$NODE2_OLD_KEY" --peer-signing-key "2=$NODE2_KEY" --peer-signing-key "3=$NODE3_KEY" --data-dir "$DATA_DIR/node1" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node1-second-restart.log" 2>&1 &
+RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --node-signing-key "$NODE1_KEY" --peer-signing-key "2=$NODE2_OLD_KEY" --peer-signing-key "2=$NODE2_KEY" --peer-signing-key "3=$NODE3_KEY" --catch-up-interval-ms 100 --data-dir "$DATA_DIR/node1" --cluster-config "$CLUSTER_CONFIG" >"$LOG_DIR/node1-second-restart.log" 2>&1 &
 PID1="$!"
 PIDS="$PID1 $PID2 $PID3"
 for _ in $(seq 1 100); do
@@ -339,8 +339,12 @@ for _ in $(seq 1 100); do
   fi
   sleep 0.05
 done
-"$BIN" get --node http://127.0.0.1:7201 gamma | tee "$LOG_DIR/get-caught-up.out"
-grep -q '"leaderless"' "$LOG_DIR/get-caught-up.out"
+for _ in $(seq 1 100); do
+  if test "$("$BIN" stale-get --node http://127.0.0.1:7201 gamma)" = 'Some("leaderless")'; then
+    break
+  fi
+  sleep 0.05
+done
 test "$("$BIN" stale-get --node http://127.0.0.1:7201 gamma)" = 'Some("leaderless")'
 
 kill "$PID2"
