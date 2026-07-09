@@ -21,7 +21,7 @@ The harnesses are compiled only with `cfg(kani)` and do not affect normal builds
 - `quepaxa-sim`: intersecting phase-2 quorums agree when the shared recorder carries the maximum prior aggregate.
 - `quepaxa-sim`: majority delivery is enough to satisfy a three-recorder quorum.
 - `meerkat-kv`: compare-and-swap only writes on an expected-value match.
-- `meerkat-kv`: leases never move to a lower epoch, cannot transfer to another holder at the same epoch, and release requires the matching holder and epoch.
+- `meerkat-kv`: leases never move to a lower epoch, cannot transfer to another holder at the same epoch, release requires the matching holder and epoch, and lease-guarded writes require the matching holder and epoch.
 
 ## Verification Plan
 

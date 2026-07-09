@@ -83,6 +83,9 @@ pub enum Command {
         expected: Option<String>,
         value: String,
     },
+    GetLease {
+        name: String,
+    },
     AcquireLease {
         name: String,
         holder: String,
@@ -92,6 +95,11 @@ pub enum Command {
         name: String,
         holder: String,
         epoch: u64,
+    },
+    PutIfLease {
+        key: String,
+        value: String,
+        lease: LeaseGuard,
     },
 }
 
@@ -105,6 +113,11 @@ pub enum TxnCommand {
         key: String,
         expected: Option<String>,
         value: String,
+    },
+    PutIfLease {
+        key: String,
+        value: String,
+        lease: LeaseGuard,
     },
 }
 
@@ -121,6 +134,7 @@ pub enum CommandResult {
         previous: Option<String>,
         applied: bool,
     },
+    Lease(Option<Lease>),
     LeaseAcquired {
         epoch: u64,
     },
@@ -130,6 +144,10 @@ pub enum CommandResult {
     },
     LeaseReleased,
     LeaseNotHeld,
+    LeaseWrite {
+        current: Option<Lease>,
+        written: bool,
+    },
     Pending {
         slot: u64,
     },
@@ -137,6 +155,13 @@ pub enum CommandResult {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Lease {
+    pub holder: String,
+    pub epoch: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LeaseGuard {
+    pub name: String,
     pub holder: String,
     pub epoch: u64,
 }
@@ -188,6 +213,7 @@ impl KvState {
                 }
                 CommandResult::CompareAndSwap { previous, applied }
             }
+            Command::GetLease { name } => CommandResult::Lease(self.leases.get(&name).cloned()),
             Command::AcquireLease {
                 name,
                 holder,
@@ -219,6 +245,7 @@ impl KvState {
                 }
                 _ => CommandResult::LeaseNotHeld,
             },
+            Command::PutIfLease { key, value, lease } => self.apply_put_if_lease(key, value, lease),
         }
     }
 
@@ -257,7 +284,28 @@ impl KvState {
                 expected,
                 value,
             }),
+            TxnCommand::PutIfLease { key, value, lease } => {
+                self.apply_put_if_lease(key, value, lease)
+            }
         }
+    }
+
+    fn apply_put_if_lease(
+        &mut self,
+        key: String,
+        value: String,
+        lease: LeaseGuard,
+    ) -> CommandResult {
+        let current = self.leases.get(&lease.name).cloned();
+        let written = current
+            .as_ref()
+            .is_some_and(|current| current.holder == lease.holder && current.epoch == lease.epoch);
+
+        if written {
+            self.values.insert(key, value);
+        }
+
+        CommandResult::LeaseWrite { current, written }
     }
 }
 
@@ -267,6 +315,7 @@ fn is_failed_transaction_result(result: &CommandResult) -> bool {
         CommandResult::CompareAndSwap { applied: false, .. }
             | CommandResult::LeaseConflict { .. }
             | CommandResult::LeaseNotHeld
+            | CommandResult::LeaseWrite { written: false, .. }
             | CommandResult::Pending { .. }
     )
 }
@@ -433,6 +482,83 @@ mod tests {
     }
 
     #[test]
+    fn lease_get_reports_current_lease_state() {
+        let mut state = KvState::default();
+
+        assert_eq!(
+            state.apply(Command::GetLease {
+                name: "writer".into(),
+            }),
+            CommandResult::Lease(None)
+        );
+        state.apply(Command::AcquireLease {
+            name: "writer".into(),
+            holder: "node-a".into(),
+            epoch: 7,
+        });
+
+        assert_eq!(
+            state.apply(Command::GetLease {
+                name: "writer".into(),
+            }),
+            CommandResult::Lease(Some(Lease {
+                holder: "node-a".into(),
+                epoch: 7,
+            }))
+        );
+    }
+
+    #[test]
+    fn lease_guarded_put_requires_current_holder_and_epoch() {
+        let mut state = KvState::default();
+        state.apply(Command::AcquireLease {
+            name: "writer".into(),
+            holder: "node-a".into(),
+            epoch: 7,
+        });
+
+        assert_eq!(
+            state.apply(Command::PutIfLease {
+                key: "a".into(),
+                value: "written".into(),
+                lease: LeaseGuard {
+                    name: "writer".into(),
+                    holder: "node-a".into(),
+                    epoch: 7,
+                },
+            }),
+            CommandResult::LeaseWrite {
+                current: Some(Lease {
+                    holder: "node-a".into(),
+                    epoch: 7,
+                }),
+                written: true,
+            }
+        );
+        assert_eq!(state.stale_value("a"), Some("written"));
+
+        assert_eq!(
+            state.apply(Command::PutIfLease {
+                key: "a".into(),
+                value: "stale".into(),
+                lease: LeaseGuard {
+                    name: "writer".into(),
+                    holder: "node-b".into(),
+                    epoch: 7,
+                },
+            }),
+            CommandResult::LeaseWrite {
+                current: Some(Lease {
+                    holder: "node-a".into(),
+                    epoch: 7,
+                }),
+                written: false,
+            }
+        );
+        assert_eq!(state.stale_value("a"), Some("written"));
+    }
+
+    #[test]
     fn request_ids_make_retried_commands_idempotent() {
         let mut state = KvState::default();
         let request = Command::Request {
@@ -566,6 +692,53 @@ mod tests {
         assert_eq!(state.stale_value("a"), Some("old"));
         assert_eq!(state.stale_value("b"), None);
     }
+
+    #[test]
+    fn transaction_rolls_back_all_operations_when_lease_guard_fails() {
+        let mut state = KvState::default();
+        state.apply(Command::AcquireLease {
+            name: "writer".into(),
+            holder: "node-a".into(),
+            epoch: 3,
+        });
+
+        let result = state.apply(Command::Transaction {
+            commands: vec![
+                TxnCommand::Put {
+                    key: "before".into(),
+                    value: "bad".into(),
+                },
+                TxnCommand::PutIfLease {
+                    key: "guarded".into(),
+                    value: "bad".into(),
+                    lease: LeaseGuard {
+                        name: "writer".into(),
+                        holder: "node-b".into(),
+                        epoch: 3,
+                    },
+                },
+            ],
+        });
+
+        assert_eq!(
+            result,
+            CommandResult::Transaction {
+                results: vec![
+                    CommandResult::Written,
+                    CommandResult::LeaseWrite {
+                        current: Some(Lease {
+                            holder: "node-a".into(),
+                            epoch: 3,
+                        }),
+                        written: false,
+                    },
+                ],
+                applied: false,
+            }
+        );
+        assert_eq!(state.stale_value("before"), None);
+        assert_eq!(state.stale_value("guarded"), None);
+    }
 }
 
 #[cfg(kani)]
@@ -650,6 +823,12 @@ mod verification {
             }
             _ => (existing, LeaseResult::NotHeld),
         }
+    }
+
+    fn lease_guard_allows_write(existing: Option<(bool, u64)>, holder: bool, epoch: u64) -> bool {
+        existing.is_some_and(|(existing_holder, existing_epoch)| {
+            existing_holder == holder && existing_epoch == epoch
+        })
     }
 
     #[kani::proof]
@@ -763,5 +942,34 @@ mod verification {
             assert_eq!(result, LeaseResult::NotHeld);
             assert_eq!(lease, Some((true, existing_epoch)));
         }
+    }
+
+    #[kani::proof]
+    fn lease_guarded_write_requires_matching_holder_and_epoch() {
+        let existing_holder: bool = kani::any();
+        let existing_epoch: u64 = kani::any();
+        let requested_holder: bool = kani::any();
+        let requested_epoch: u64 = kani::any();
+
+        let written = lease_guard_allows_write(
+            Some((existing_holder, existing_epoch)),
+            requested_holder,
+            requested_epoch,
+        );
+
+        if written {
+            assert_eq!(requested_holder, existing_holder);
+            assert_eq!(requested_epoch, existing_epoch);
+        } else if requested_holder == existing_holder {
+            assert_ne!(requested_epoch, existing_epoch);
+        } else if requested_epoch == existing_epoch {
+            assert_ne!(requested_holder, existing_holder);
+        }
+
+        assert!(!lease_guard_allows_write(
+            None,
+            requested_holder,
+            requested_epoch
+        ));
     }
 }

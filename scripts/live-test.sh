@@ -58,6 +58,9 @@ done
 "$BIN" cas --node http://127.0.0.1:7203 alpha --expected one two | tee "$LOG_DIR/cas.out"
 "$BIN" lease-acquire --node http://127.0.0.1:7202 writer node-a 1 | tee "$LOG_DIR/lease-a.out"
 "$BIN" lease-acquire --node http://127.0.0.1:7203 writer node-b 1 | tee "$LOG_DIR/lease-b.out"
+"$BIN" lease-get --node http://127.0.0.1:7201 writer | tee "$LOG_DIR/lease-get.out"
+"$BIN" lease-put --node http://127.0.0.1:7202 writer node-a 1 lease/guarded ok | tee "$LOG_DIR/lease-put-ok.out"
+"$BIN" lease-put --node http://127.0.0.1:7203 writer node-b 1 lease/guarded bad | tee "$LOG_DIR/lease-put-stale.out"
 "$BIN" put --node http://127.0.0.1:7201 'slash/key' pathvalue | tee "$LOG_DIR/put-slash.out"
 "$BIN" put --node http://127.0.0.1:7202 --node http://127.0.0.1:7203 hedged value | tee "$LOG_DIR/put-hedged.out"
 "$BIN" batch-put --node http://127.0.0.1:7201 batch/a=one batch/b=two | tee "$LOG_DIR/batch-put.out"
@@ -67,6 +70,10 @@ grep -q '"one"' "$LOG_DIR/get.out"
 grep -q 'applied: true' "$LOG_DIR/cas.out"
 grep -q 'LeaseAcquired' "$LOG_DIR/lease-a.out"
 grep -q 'LeaseConflict' "$LOG_DIR/lease-b.out"
+grep -q 'Some' "$LOG_DIR/lease-get.out"
+grep -q '"node-a"' "$LOG_DIR/lease-get.out"
+grep -q 'written: true' "$LOG_DIR/lease-put-ok.out"
+grep -q 'written: false' "$LOG_DIR/lease-put-stale.out"
 grep -q '"value"' "$LOG_DIR/put-hedged.out"
 grep -q 'Batch' "$LOG_DIR/batch-put.out"
 
@@ -75,6 +82,7 @@ for port in 7201 7202 7203; do
   test "$value" = 'Some("two")'
 done
 test "$("$BIN" stale-get --node http://127.0.0.1:7201 'slash/key')" = 'Some("pathvalue")'
+test "$("$BIN" stale-get --node http://127.0.0.1:7201 lease/guarded)" = 'Some("ok")'
 test "$("$BIN" stale-get --node http://127.0.0.1:7202 hedged)" = 'Some("value")'
 test "$("$BIN" stale-get --node http://127.0.0.1:7203 batch/a)" = 'Some("one")'
 test "$("$BIN" stale-get --node http://127.0.0.1:7203 batch/b)" = 'Some("two")'
@@ -96,6 +104,7 @@ test "$("$BIN" stale-get --node http://127.0.0.1:7201 alpha)" = 'Some("two")'
 
 "$BIN" txn --node http://127.0.0.1:7201 cas:alpha:two=txn-alpha put:txn/new=value | tee "$LOG_DIR/txn-success.out"
 "$BIN" txn --node http://127.0.0.1:7201 put:txn/rollback=bad cas:alpha:wrong=bad-alpha | tee "$LOG_DIR/txn-fail.out"
+"$BIN" txn --node http://127.0.0.1:7201 put:lease/txn-rollback=bad lease-put:writer:node-b:1:lease/guarded=bad | tee "$LOG_DIR/txn-lease-fail.out"
 "$BIN" put --node http://127.0.0.1:7201 idem zero | tee "$LOG_DIR/put-idem.out"
 "$BIN" --request-id retry-cas cas --node http://127.0.0.1:7202 idem --expected zero once | tee "$LOG_DIR/cas-idem-a.out"
 "$BIN" put --node http://127.0.0.1:7201 idem changed | tee "$LOG_DIR/put-idem-changed.out"
@@ -103,6 +112,7 @@ test "$("$BIN" stale-get --node http://127.0.0.1:7201 alpha)" = 'Some("two")'
 
 grep -q 'applied: true' "$LOG_DIR/txn-success.out"
 grep -q 'applied: false' "$LOG_DIR/txn-fail.out"
+grep -q 'applied: false' "$LOG_DIR/txn-lease-fail.out"
 grep -q 'applied: true' "$LOG_DIR/cas-idem-a.out"
 grep -q 'applied: true' "$LOG_DIR/cas-idem-b.out"
 
@@ -112,6 +122,8 @@ for port in 7201 7202 7203; do
 done
 test "$("$BIN" stale-get --node http://127.0.0.1:7202 txn/new)" = 'Some("value")'
 test "$("$BIN" stale-get --node http://127.0.0.1:7203 txn/rollback)" = 'None'
+test "$("$BIN" stale-get --node http://127.0.0.1:7203 lease/txn-rollback)" = 'None'
+test "$("$BIN" stale-get --node http://127.0.0.1:7203 lease/guarded)" = 'Some("ok")'
 test "$("$BIN" stale-get --node http://127.0.0.1:7203 idem)" = 'Some("changed")'
 
 kill "$PID1"

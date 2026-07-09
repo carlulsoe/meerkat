@@ -63,12 +63,17 @@ target/debug/meerkat-node txn --node http://127.0.0.1:7201 cas:alpha:three=four 
 target/debug/meerkat-node get --node http://127.0.0.1:7202 alpha
 target/debug/meerkat-node cas --node http://127.0.0.1:7203 alpha --expected one two
 target/debug/meerkat-node lease-acquire --node http://127.0.0.1:7202 writer node-a 1
+target/debug/meerkat-node lease-get --node http://127.0.0.1:7202 writer
+target/debug/meerkat-node lease-put --node http://127.0.0.1:7202 writer node-a 1 guarded-key guarded-value
+target/debug/meerkat-node txn --node http://127.0.0.1:7201 lease-put:writer:node-a:1:guarded-key=next-value
 target/debug/meerkat-node stale-get --node http://127.0.0.1:7201 alpha
 ```
 
 `--cluster-token` authenticates peer-only recorder, apply, local-command, and decision catch-up RPCs. `--client-token` authenticates client commands and stale reads. Keep them distinct.
 Peer URLs must use HTTPS unless they are loopback HTTP URLs for local development.
 Token comparison is constant-time, but the token scheme is still a development mechanism rather than full production identity.
+
+Lease-guarded writes require the current replicated lease holder and epoch to match the supplied guard. A failed lease guard does not mutate the target key and fails the surrounding transaction when used through `txn`.
 
 With `--data-dir`, each node writes checksummed JSONL command and recorder logs, periodically writes an atomic checksummed node snapshot, compacts the command log after successful snapshots, and restores from snapshot plus any remaining log tail on restart. Older raw JSON records are still accepted during replay for local upgrade compatibility.
 

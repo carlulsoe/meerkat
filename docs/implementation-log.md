@@ -25,6 +25,7 @@ Status:
   - [x] P4b: Checksummed durable snapshots and log frames with corruption detection.
 - [ ] P5: Transactional KV, lease API hardening, and serializability tests.
   - [x] P5a: Atomic KV transactions with CAS-guarded rollback semantics.
+  - [x] P5b: Lease inspection and lease-guarded KV writes with rollback semantics.
 - [ ] P6: Membership reconfiguration, bootstrap/join/remove flows, and placement hooks.
 - [ ] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
 - [ ] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
@@ -234,6 +235,36 @@ Scope:
 - Extended the live test with a successful transaction and a failed transaction that verifies rollback through stale reads.
 - Added formal coverage for the CAS-guarded transaction rollback invariant.
 - Documented transaction CLI usage in the README.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-kv -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+- `scripts/verify-formal.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P5b: Lease API Hardening
+
+Scope:
+
+- Added a replicated `GetLease` command so clients can perform linearized lease inspection.
+- Added lease-guarded KV writes that require the current replicated lease holder and epoch to match before mutating a key.
+- Added lease-guarded writes to transaction operations so stale lease guards fail the transaction and roll back earlier writes.
+- Added CLI support for `lease-get`, `lease-put`, and transaction `lease-put:name:holder:epoch:key=value` operations.
+- Extended unit coverage for lease inspection, guarded writes, transaction rollback on failed lease guards, and transaction parser coverage.
+- Extended the live test with successful and rejected lease-guarded writes plus a failed lease-guarded transaction rollback.
+- Added formal coverage for the lease-guarded write invariant.
+- Documented the lease-guarded API contract in the README and formal verification notes.
 
 Proof:
 

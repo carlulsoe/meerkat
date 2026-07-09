@@ -2,9 +2,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use meerkat_kv::{Command, RequestId, TxnCommand};
+use meerkat_kv::{Command, LeaseGuard, RequestId, TxnCommand};
 use meerkat_node::{fetch_health, parse_peer, read_stale, serve, submit_to_any, NodeConfig};
 
 #[derive(Debug, Parser)]
@@ -77,12 +77,26 @@ enum Commands {
         holder: String,
         epoch: u64,
     },
+    LeaseGet {
+        #[arg(long = "node", required = true)]
+        nodes: Vec<String>,
+        name: String,
+    },
     LeaseRelease {
         #[arg(long = "node", required = true)]
         nodes: Vec<String>,
         name: String,
         holder: String,
         epoch: u64,
+    },
+    LeasePut {
+        #[arg(long = "node", required = true)]
+        nodes: Vec<String>,
+        name: String,
+        holder: String,
+        epoch: u64,
+        key: String,
+        value: String,
     },
     StaleGet {
         #[arg(long)]
@@ -248,6 +262,19 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Commands::LeaseGet { nodes, name } => {
+            print_response(
+                submit_to_any(
+                    &nodes,
+                    required_token(cli.token.as_deref())?,
+                    request_id,
+                    Command::GetLease { name },
+                    hedge_delay,
+                )
+                .await,
+            );
+            Ok(())
+        }
         Commands::LeaseRelease {
             nodes,
             name,
@@ -263,6 +290,34 @@ async fn main() -> Result<()> {
                         name,
                         holder,
                         epoch,
+                    },
+                    hedge_delay,
+                )
+                .await,
+            );
+            Ok(())
+        }
+        Commands::LeasePut {
+            nodes,
+            name,
+            holder,
+            epoch,
+            key,
+            value,
+        } => {
+            print_response(
+                submit_to_any(
+                    &nodes,
+                    required_token(cli.token.as_deref())?,
+                    request_id,
+                    Command::PutIfLease {
+                        key,
+                        value,
+                        lease: LeaseGuard {
+                            name,
+                            holder,
+                            epoch,
+                        },
                     },
                     hedge_delay,
                 )
@@ -322,8 +377,44 @@ fn parse_txn_op(raw: &str) -> Result<TxnCommand> {
         });
     }
 
+    if let Some(rest) = raw.strip_prefix("lease-put:") {
+        let mut parts = rest.splitn(4, ':');
+        let name = parts.next().ok_or_else(|| {
+            anyhow::anyhow!("txn lease-put entries must be lease-put:name:holder:epoch:key=value")
+        })?;
+        let holder = parts.next().ok_or_else(|| {
+            anyhow::anyhow!("txn lease-put entries must be lease-put:name:holder:epoch:key=value")
+        })?;
+        let epoch = parts
+            .next()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "txn lease-put entries must be lease-put:name:holder:epoch:key=value"
+                )
+            })?
+            .parse()
+            .with_context(|| {
+                format!("txn lease-put entries must include a numeric epoch in {raw}")
+            })?;
+        let pair = parts.next().ok_or_else(|| {
+            anyhow::anyhow!("txn lease-put entries must be lease-put:name:holder:epoch:key=value")
+        })?;
+        let (key, value) = pair.split_once('=').ok_or_else(|| {
+            anyhow::anyhow!("txn lease-put entries must be lease-put:name:holder:epoch:key=value")
+        })?;
+        return Ok(TxnCommand::PutIfLease {
+            key: key.to_string(),
+            value: value.to_string(),
+            lease: LeaseGuard {
+                name: name.to_string(),
+                holder: holder.to_string(),
+                epoch,
+            },
+        });
+    }
+
     Err(anyhow::anyhow!(
-        "txn entries must be put:key=value or cas:key:expected=value"
+        "txn entries must be put:key=value, cas:key:expected=value, or lease-put:name:holder:epoch:key=value"
     ))
 }
 
@@ -342,5 +433,26 @@ fn print_response<T: std::fmt::Debug>(response: Result<T>) {
             eprintln!("{error:#}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_transaction_lease_put_operation() {
+        assert_eq!(
+            parse_txn_op("lease-put:writer:node-a:7:key=value").unwrap(),
+            TxnCommand::PutIfLease {
+                key: "key".into(),
+                value: "value".into(),
+                lease: LeaseGuard {
+                    name: "writer".into(),
+                    holder: "node-a".into(),
+                    epoch: 7,
+                },
+            }
+        );
     }
 }
