@@ -73,6 +73,60 @@ Commit:
 
 - Pending until this log update is committed.
 
+## 2026-07-09 - Catch-Up Adoption Formal Check
+
+Scope:
+
+- Extracted the higher-step catch-up adoption rule into a helper used by `Cluster::propose`.
+- Added a Kani harness proving catch-up only adopts proposals observed in a higher-step reply's `first_current`.
+- Added a focused unit test for adopting a higher-step `first_current` proposal.
+- Moved the catch-up property from planned to current verification coverage.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p quepaxa-core`
+- `scripts/verify-formal.sh`
+
+Commit:
+
+- Pending until this log update is committed.
+
+## 2026-07-09 - Phase-2 Decision Formal Check
+
+Scope:
+
+- Extracted the core phase-2 decision rule into a helper used by `Cluster::propose`.
+- Added a Kani harness proving phase-2 only decides when the working proposal equals the quorum's best prior aggregate.
+- Added a focused unit test for the non-decision case when a better prior aggregate exists.
+- Moved the phase-2 property from planned to current verification coverage.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p quepaxa-core`
+- `scripts/verify-formal.sh`
+
+Commit:
+
+- Pending until this log update is committed.
+
+## 2026-07-09 - Verification Plan Imported From Wiki
+
+Scope:
+
+- Copied the personal-wiki verification plan and Rust tool notes into `docs/verification/formal-verification.md`.
+- Reconciled the plan with the repo's current implementation state: existing Kani harnesses, deterministic simulator, HTTP node, durable replay, and live cluster proof.
+- Added README linkage to the verification plan and `scripts/verify-formal.sh`.
+
+Proof:
+
+- Documentation-only change.
+
+Commit:
+
+- Pending until this log update is committed.
+
 ## 2026-07-08 - Milestone 3: Durable Node Recovery
 
 Scope:

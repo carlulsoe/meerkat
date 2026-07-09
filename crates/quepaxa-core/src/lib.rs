@@ -361,16 +361,10 @@ impl<V: Clone + Debug + Eq> Cluster<V> {
                     }
                     1 => {}
                     2 => {
-                        let best =
-                            best_prior(&replies).ok_or(ProposeError::MissingProposal { step })?;
-                        if proposal == best {
-                            return Ok(Decision {
-                                slot,
-                                value: proposal.value,
-                                decided_by: config.proposer,
-                                step,
-                                fast_path: false,
-                            });
+                        if let Some(decision) =
+                            phase_two_decision(slot, step, &proposal, &config, &replies)?
+                        {
+                            return Ok(decision);
                         }
                     }
                     3 => {
@@ -380,16 +374,11 @@ impl<V: Clone + Debug + Eq> Cluster<V> {
                     _ => unreachable!("phase is step modulo 4"),
                 }
                 step += 1;
-            } else if let Some(reply) = replies
-                .iter()
-                .filter(|reply| reply.step > step)
-                .max_by_key(|reply| reply.step)
-            {
-                step = reply.step;
-                proposal = reply
-                    .first_current
-                    .clone()
-                    .ok_or(ProposeError::MissingProposal { step })?;
+            } else if replies.iter().any(|reply| reply.step > step) {
+                let catch_up = catch_up_to_higher_step(step, &replies)?
+                    .expect("higher-step reply was already found");
+                step = catch_up.0;
+                proposal = catch_up.1;
             } else {
                 step += 1;
             }
@@ -449,6 +438,46 @@ fn best_prior<V: Clone + Eq>(replies: &[RecordReply<V>]) -> Option<Proposal<V>> 
         .iter()
         .filter_map(|reply| reply.aggregate_prior.clone())
         .max()
+}
+
+fn phase_two_decision<V: Clone + Eq>(
+    slot: Slot,
+    step: Step,
+    proposal: &Proposal<V>,
+    config: &ProposerConfig,
+    replies: &[RecordReply<V>],
+) -> Result<Option<Decision<V>>, ProposeError> {
+    let best = best_prior(replies).ok_or(ProposeError::MissingProposal { step })?;
+    if proposal == &best {
+        return Ok(Some(Decision {
+            slot,
+            value: proposal.value.clone(),
+            decided_by: config.proposer,
+            step,
+            fast_path: false,
+        }));
+    }
+    Ok(None)
+}
+
+fn catch_up_to_higher_step<V: Clone>(
+    current_step: Step,
+    replies: &[RecordReply<V>],
+) -> Result<Option<(Step, Proposal<V>)>, ProposeError> {
+    let Some(reply) = replies
+        .iter()
+        .filter(|reply| reply.step > current_step)
+        .max_by_key(|reply| reply.step)
+    else {
+        return Ok(None);
+    };
+
+    let step = reply.step;
+    let proposal = reply
+        .first_current
+        .clone()
+        .ok_or(ProposeError::MissingProposal { step })?;
+    Ok(Some((step, proposal)))
 }
 
 fn unanimous_first_with_priority<V: Clone + Eq>(
@@ -598,6 +627,56 @@ mod tests {
 
         assert_eq!(unanimous_first_with_priority(&replies, u64::MAX), None);
     }
+
+    #[test]
+    fn phase_two_only_decides_on_best_prior() {
+        let candidate = Proposal::new(5, 1, "candidate");
+        let better = Proposal::new(9, 2, "better");
+        let replies = vec![
+            RecordReply {
+                recorder: 1,
+                step: FIRST_ROUND_STEP + 2,
+                first_current: None,
+                aggregate_prior: Some(candidate.clone()),
+            },
+            RecordReply {
+                recorder: 2,
+                step: FIRST_ROUND_STEP + 2,
+                first_current: None,
+                aggregate_prior: Some(better),
+            },
+        ];
+        let config = ProposerConfig::new(1, Some(1));
+
+        let decision =
+            phase_two_decision(7, FIRST_ROUND_STEP + 2, &candidate, &config, &replies).unwrap();
+
+        assert_eq!(decision, None);
+    }
+
+    #[test]
+    fn catch_up_adopts_higher_step_first_current() {
+        let lower = Proposal::new(1, 1, "lower");
+        let higher = Proposal::new(2, 2, "higher");
+        let replies = vec![
+            RecordReply {
+                recorder: 1,
+                step: FIRST_ROUND_STEP,
+                first_current: Some(lower),
+                aggregate_prior: None,
+            },
+            RecordReply {
+                recorder: 2,
+                step: FIRST_ROUND_STEP + 2,
+                first_current: Some(higher.clone()),
+                aggregate_prior: None,
+            },
+        ];
+
+        let catch_up = catch_up_to_higher_step(FIRST_ROUND_STEP, &replies).unwrap();
+
+        assert_eq!(catch_up, Some((FIRST_ROUND_STEP + 2, higher)));
+    }
 }
 
 #[cfg(kani)]
@@ -712,6 +791,109 @@ mod verification {
             assert_eq!(decided.priority, required_priority);
         } else {
             assert!(left != right || left.priority != required_priority);
+        }
+    }
+
+    fn maybe_prior(value: u8) -> Option<Proposal<u8>> {
+        if kani::any() {
+            Some(proposal(value))
+        } else {
+            None
+        }
+    }
+
+    #[kani::proof]
+    fn phase_two_decision_requires_working_proposal_to_equal_best_prior() {
+        let step = FIRST_ROUND_STEP + 2;
+        let slot = bounded_step(8);
+        let working = proposal(1);
+        let config = ProposerConfig::new(kani::any(), None);
+        let replies = [
+            RecordReply {
+                recorder: 1,
+                step,
+                first_current: None,
+                aggregate_prior: maybe_prior(2),
+            },
+            RecordReply {
+                recorder: 2,
+                step,
+                first_current: None,
+                aggregate_prior: maybe_prior(3),
+            },
+            RecordReply {
+                recorder: 3,
+                step,
+                first_current: None,
+                aggregate_prior: maybe_prior(4),
+            },
+        ];
+        let best = best_prior(&replies);
+
+        match phase_two_decision(slot, step, &working, &config, &replies) {
+            Ok(Some(decision)) => {
+                assert_eq!(Some(working.clone()), best);
+                assert_eq!(decision.slot, slot);
+                assert_eq!(decision.step, step);
+                assert_eq!(decision.value, working.value);
+                assert_eq!(decision.decided_by, config.proposer);
+                assert!(!decision.fast_path);
+            }
+            Ok(None) => {
+                assert!(best.is_some());
+                assert_ne!(Some(working), best);
+            }
+            Err(ProposeError::MissingProposal { step: missing_step }) => {
+                assert_eq!(missing_step, step);
+                assert!(best.is_none());
+            }
+            Err(_) => unreachable!("phase-two selection only reports missing prior proposals"),
+        }
+    }
+
+    #[kani::proof]
+    fn catch_up_to_higher_step_only_adopts_observed_first_current() {
+        let current_step = bounded_step(8);
+        let replies = [
+            RecordReply {
+                recorder: 1,
+                step: bounded_step(10),
+                first_current: maybe_prior(2),
+                aggregate_prior: None,
+            },
+            RecordReply {
+                recorder: 2,
+                step: bounded_step(10),
+                first_current: maybe_prior(3),
+                aggregate_prior: None,
+            },
+            RecordReply {
+                recorder: 3,
+                step: bounded_step(10),
+                first_current: maybe_prior(4),
+                aggregate_prior: None,
+            },
+        ];
+
+        match catch_up_to_higher_step(current_step, &replies) {
+            Ok(Some((adopted_step, adopted))) => {
+                assert!(adopted_step > current_step);
+                assert!(replies.iter().any(|reply| {
+                    reply.step == adopted_step && reply.first_current.as_ref() == Some(&adopted)
+                }));
+                assert!(replies.iter().all(|reply| reply.step <= adopted_step));
+            }
+            Ok(None) => {
+                assert!(replies.iter().all(|reply| reply.step <= current_step));
+            }
+            Err(ProposeError::MissingProposal { step }) => {
+                assert!(step > current_step);
+                assert!(replies.iter().any(|reply| {
+                    reply.step == step && reply.step > current_step && reply.first_current.is_none()
+                }));
+                assert!(replies.iter().all(|reply| reply.step <= step));
+            }
+            Err(_) => unreachable!("catch-up only reports missing first-current proposals"),
         }
     }
 

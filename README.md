@@ -7,9 +7,9 @@ The repo starts with the paper model in memory:
 - `quepaxa-core`: proposal types, interval summary register, recorders, and a deterministic one-slot proposer.
 - `meerkat-log`: a slot-ordered decided log over the in-memory core.
 - `meerkat-kv`: a compact key-value and lease state machine applied from log entries.
-- `meerkat-node`: placeholder for a future runtime and networking layer.
+- `meerkat-node`: a runnable HTTP node and CLI client with quorum recorder RPCs, client commands, stale reads, and optional local durability.
 
-This is intentionally not a production database. The first goal is protocol comprehension and deterministic tests; networking, persistence, reconfiguration, and operational hardening come later.
+This is intentionally not a production database. The first goal is still protocol comprehension and deterministic tests, but the current slice already includes a runnable networking layer and durable local replay. Reconfiguration, snapshots/compaction, and operational hardening still come later.
 
 ## Current Slice
 
@@ -72,6 +72,7 @@ With `--data-dir`, each node writes JSONL command and recorder logs and replays 
 ## Next Work
 
 - Add randomized/property-test generation on top of `quepaxa-sim`.
+- Extend the formal verification plan in `docs/verification/formal-verification.md`; current Kani harnesses run through `scripts/verify-formal.sh`.
 - Add snapshots/compaction for long-running nodes.
 - Add membership reconfiguration.
 - Add production identity, TLS provisioning, transport hardening, and observability.

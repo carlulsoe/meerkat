@@ -1,8 +1,8 @@
 # Formal Verification
 
-This project uses Kani for bounded Rust model checking of the first protocol and state-machine properties.
+This project uses layered verification. The current executable checks are Kani proof harnesses over the Rust core and state machine; broader protocol checks should stay in the deterministic simulator or a separate protocol model before the networking layer grows further.
 
-Run:
+Run the current Rust harnesses:
 
 ```bash
 scripts/verify-formal.sh
@@ -10,12 +10,43 @@ scripts/verify-formal.sh
 
 The harnesses are compiled only with `cfg(kani)` and do not affect normal builds or tests.
 
-## Properties To Verify First
+## Current Rust Harnesses
 
 - `quepaxa-core`: interval summary registers keep the first proposal for the current step, track the maximum current proposal, expose the previous aggregate when advancing exactly one step, drop the previous aggregate when steps are skipped, and ignore stale records without rewinding.
+- `quepaxa-core`: catch-up to a higher recorder step only adopts proposals observed as `first_current`.
 - `quepaxa-core`: fast-path decisions require a unanimous first proposal at the configured highest priority.
+- `quepaxa-core`: phase-2 decisions require the working proposal to equal the best prior aggregate for the quorum.
 - `quepaxa-core`: a three-recorder quorum tolerates one unavailable recorder and blocks when fewer than two recorders are live.
 - `quepaxa-sim`: intersecting phase-2 quorums agree when the shared recorder carries the maximum prior aggregate.
 - `quepaxa-sim`: majority delivery is enough to satisfy a three-recorder quorum.
 - `meerkat-kv`: compare-and-swap only writes on an expected-value match.
 - `meerkat-kv`: leases never move to a lower epoch, cannot transfer to another holder at the same epoch, and release requires the matching holder and epoch.
+
+## Verification Plan
+
+Use three layers rather than trying to verify the whole node at once.
+
+1. Protocol model: model one-slot QuePaxa with TLA+/Apalache or Stateright. Check agreement, validity, no divergent decisions, and catch-up behavior under reordered, dropped, duplicated, and delayed messages.
+2. Executable core: keep adding Kani proof harnesses for bounded Rust checks over core protocol/data-structure behavior.
+3. Runtime/concurrency: use Loom only if the node introduces shared-memory concurrency. The current design should prefer message passing, deterministic simulation, and live cluster tests.
+
+The next high-value checks are:
+
+- `quepaxa-core`: skipped steps cannot leak stale prior aggregates into a later decision.
+- `quepaxa-sim`: two proposers that both decide in one slot decide the same value across a bounded delivery schedule.
+- `meerkat-log`: learned decisions apply in slot order and do not skip pending gaps.
+- `meerkat-kv`: request IDs make duplicate client writes idempotent.
+- `meerkat-node`: persistence replay preserves recorder state and applied command state across restart. This may stay as deterministic integration testing rather than Kani.
+
+## Tool Notes
+
+- Kani is the best current fit for this repo's bounded Rust core checks. Keep harnesses small and avoid pulling async/networking code into Kani.
+- Stateright is the most natural Rust-native option for a distributed-system model if we want an explicit model checker that resembles actor code.
+- TLA+ plus Apalache is better for a clean mathematical model of one-slot agreement and log extension, independent of Rust implementation details.
+- Proptest should cover randomized schedules and state-machine sequences too large for model checking.
+- Loom is useful only if shared-memory concurrency becomes part of the correctness story.
+- Verus or Creusot may be worth trying later for a stable small core such as the interval summary register or deterministic transition functions, but starting there would slow implementation learning.
+
+## Boundaries
+
+Kani gives bounded model checking, not unbounded proof of the full distributed system. The live HTTP node, storage, transport failures, authentication, and operational behavior still need tests, simulation, review, and eventually a higher-level protocol model.
