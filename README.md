@@ -119,11 +119,13 @@ target/debug/meerkat-node cluster-join --cluster-config .data/cluster.json \
 target/debug/meerkat-node cluster-remove --cluster-config .data/cluster.json --id 4
 target/debug/meerkat-node cluster-set-leader --cluster-config .data/cluster.json --leader 2
 target/debug/meerkat-node cluster-reload --node http://127.0.0.1:7201 --cluster-token cluster-dev
+target/debug/meerkat-node admin-snapshot --node http://127.0.0.1:7201 --cluster-token cluster-dev
 target/debug/meerkat-node backup-data --id 1 --data-dir .data/node1 --backup-dir .data/backups/node1
 target/debug/meerkat-node restore-data --id 1 --data-dir .data/node1 --backup-dir .data/backups/node1
 ```
 
 These commands atomically replace the manifest after validation and increment its membership generation. Nodes expose their active generation through `/health`, and `cluster-reload` lets a running node adopt a newer manifest from the path it booted with when the member IDs are unchanged. Reload rejects manifests older than the node's active generation and rejects member-set changes until consensus-level membership epochs and coordinated rolling reconfiguration are implemented.
+`admin-snapshot` is an authenticated online maintenance command that forces a running node to write its current durable snapshot and compact its command log when `--data-dir` is enabled.
 
 Lease-guarded writes require the current replicated lease holder and epoch to match the supplied guard. A failed lease guard does not mutate the target key and fails the surrounding transaction when used through `txn`.
 

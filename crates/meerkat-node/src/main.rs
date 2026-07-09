@@ -7,10 +7,10 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use meerkat_kv::{Command, LeaseGuard, RequestId, TxnCommand};
 use meerkat_node::{
-    backup_node_data, fetch_health, fetch_metrics, fetch_readiness, load_cluster_manifest,
-    parse_peer, read_cluster_manifest, read_stale, reload_cluster, restore_node_data, serve,
-    submit_to_any, write_cluster_manifest, ClusterMember, NodeConfig, Placement,
-    DEFAULT_MAX_CLIENT_REQUEST_BYTES, DEFAULT_MAX_PEER_REQUEST_BYTES,
+    backup_node_data, fetch_health, fetch_metrics, fetch_readiness, force_remote_snapshot,
+    load_cluster_manifest, parse_peer, read_cluster_manifest, read_stale, reload_cluster,
+    restore_node_data, serve, submit_to_any, write_cluster_manifest, ClusterMember, NodeConfig,
+    Placement, DEFAULT_MAX_CLIENT_REQUEST_BYTES, DEFAULT_MAX_PEER_REQUEST_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -188,6 +188,12 @@ enum Commands {
         leader: u64,
     },
     ClusterReload {
+        #[arg(long)]
+        node: String,
+        #[arg(long, env = "MEERKAT_CLUSTER_TOKEN")]
+        cluster_token: String,
+    },
+    AdminSnapshot {
         #[arg(long)]
         node: String,
         #[arg(long, env = "MEERKAT_CLUSTER_TOKEN")]
@@ -529,6 +535,13 @@ async fn main() -> Result<()> {
             cluster_token,
         } => {
             println!("{:#?}", reload_cluster(&node, &cluster_token).await?);
+            Ok(())
+        }
+        Commands::AdminSnapshot {
+            node,
+            cluster_token,
+        } => {
+            println!("{:#?}", force_remote_snapshot(&node, &cluster_token).await?);
             Ok(())
         }
     }

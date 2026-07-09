@@ -40,6 +40,7 @@ Status:
 - [ ] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
   - [x] P8a: Readiness and Prometheus-style metrics endpoints.
   - [x] P8b: Offline durable node backup and restore tooling.
+  - [x] P8c: Authenticated online snapshot administration.
 - [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
 
 ## 2026-07-09 - P0: Production Target Ledger
@@ -595,6 +596,33 @@ Review:
 
 - Accepted finding: `restore-data --force` removed existing durable files before proving the backup files existed and replayed successfully. Fixed by prechecking no-force overwrites before staging, validating the backup in a staging directory, preserving existing files in a rollback directory during forced install, and adding a regression test that an incomplete backup leaves existing state intact.
 - Accepted finding: `backup-data` copied directly into an existing backup directory before writing the manifest, so a failed backup could corrupt the previous bundle. Fixed by staging the full backup directory, validating the staged copy, publishing it with rollback of the previous backup directory, and adding a regression test that a failed backup leaves the previous backup restorable.
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P8c: Online Snapshot Administration
+
+Scope:
+
+- Added authenticated `POST /admin/snapshot` for forcing a running node to write a durable snapshot and compact its command log.
+- Added `meerkat-node admin-snapshot --node --cluster-token` as the operator CLI wrapper.
+- Returned structured snapshot status including node ID, durability mode, write status, and log cursors.
+- Added focused coverage for durable snapshot writing, command-log compaction, replayability after forced snapshot, and cluster-token enforcement.
+- Extended the live test to force a snapshot on a running node and verify the snapshot file is present.
+- Documented the online snapshot maintenance command in the README.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 

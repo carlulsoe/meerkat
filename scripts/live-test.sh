@@ -183,6 +183,9 @@ test "$("$BIN" stale-get --node http://127.0.0.1:7203 batch/b)" = 'Some("two")'
 kill "$PID1"
 wait "$PID1" 2>/dev/null || true
 test -s "$DATA_DIR/node1/node-1-snapshot.json"
+"$BIN" admin-snapshot --node http://127.0.0.1:7202 --cluster-token "$CLUSTER_TOKEN" | tee "$LOG_DIR/admin-snapshot-node2.out"
+grep -q 'snapshot_written: true' "$LOG_DIR/admin-snapshot-node2.out"
+test -s "$DATA_DIR/node2/node-2-snapshot.json"
 "$BIN" backup-data --id 1 --data-dir "$DATA_DIR/node1" --backup-dir "$LOG_DIR/node1-backup" | tee "$LOG_DIR/backup-node1.out"
 grep -q '"node_id": 1' "$LOG_DIR/backup-node1.out"
 grep -q '"node-1-snapshot.json"' "$LOG_DIR/backup-node1.out"

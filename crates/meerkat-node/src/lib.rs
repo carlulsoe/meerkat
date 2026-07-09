@@ -210,6 +210,16 @@ pub struct NodeDataBackupReport {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SnapshotResponse {
+    pub node_id: NodeId,
+    pub durable: bool,
+    pub snapshot_written: bool,
+    pub next_apply: Slot,
+    pub next_propose: Slot,
+    pub last_snapshot_next_apply: Slot,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct NodeSnapshot {
     next_apply: Slot,
     next_propose: Slot,
@@ -269,6 +279,10 @@ impl AppState {
             .route(
                 "/admin/reload-cluster",
                 limited(post(reload_cluster_handler), max_peer_request_bytes),
+            )
+            .route(
+                "/admin/snapshot",
+                limited(post(snapshot_handler), max_peer_request_bytes),
             )
             .route("/stale/{key}", get(stale_get))
             .layer(TraceLayer::new_for_http())
@@ -454,6 +468,21 @@ impl AppState {
             reloaded: true,
             peer_count: guard.peers.len(),
             leader: guard.leader,
+        })
+    }
+
+    async fn force_snapshot(&self) -> Result<SnapshotResponse> {
+        let config = self.config();
+        let mut inner = self.inner.lock().await;
+        let durable = inner.snapshot_path.is_some();
+        inner.persist_snapshot()?;
+        Ok(SnapshotResponse {
+            node_id: config.id,
+            durable,
+            snapshot_written: durable,
+            next_apply: inner.next_apply,
+            next_propose: inner.next_propose,
+            last_snapshot_next_apply: inner.last_snapshot_next_apply,
         })
     }
 
@@ -2253,6 +2282,21 @@ pub async fn reload_cluster(node: &str, token: &str) -> Result<ReloadClusterResp
         .context("decode reload cluster response")
 }
 
+pub async fn force_remote_snapshot(node: &str, token: &str) -> Result<SnapshotResponse> {
+    let client = Client::new();
+    client
+        .post(format!("{}/admin/snapshot", node.trim_end_matches('/')))
+        .header("x-meerkat-cluster-token", token)
+        .send()
+        .await
+        .context("force snapshot")?
+        .error_for_status()
+        .context("force snapshot status")?
+        .json::<SnapshotResponse>()
+        .await
+        .context("decode snapshot response")
+}
+
 async fn health(State(state): State<AppState>) -> Json<Health> {
     let config = state.config();
     let inner = state.inner.lock().await;
@@ -2342,6 +2386,14 @@ async fn reload_cluster_handler(
 ) -> Result<Json<ReloadClusterResponse>, AppError> {
     ensure_cluster_token(&state, &headers)?;
     Ok(Json(state.reload_cluster_manifest()?))
+}
+
+async fn snapshot_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<SnapshotResponse>, AppError> {
+    ensure_cluster_token(&state, &headers)?;
+    Ok(Json(state.force_snapshot().await?))
 }
 
 async fn stale_get(
@@ -3040,6 +3092,75 @@ mod tests {
         assert!(body.contains("meerkat_durable_enabled 0"));
         assert!(body.contains("meerkat_hedge_peer_successes_total{peer_id=\"2\"} 1"));
         assert!(body.contains("meerkat_hedge_peer_failures_total{peer_id=\"2\"} 1"));
+    }
+
+    #[tokio::test]
+    async fn force_snapshot_writes_durable_snapshot_and_compacts_log() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state = AppState::new(NodeConfig {
+            id: 1,
+            leader: Some(1),
+            cluster_generation: 0,
+            hedge_delay: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            node_signing_key: String::new(),
+            peer_signing_keys: HashMap::new(),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
+            data_dir: Some(tempdir.path().to_path_buf()),
+            cluster_config_path: None,
+            peers: vec![Peer {
+                id: 1,
+                url: "http://127.0.0.1:1".into(),
+            }],
+        })
+        .unwrap();
+        {
+            let mut inner = state.inner.lock().await;
+            inner
+                .apply_decision(
+                    0,
+                    Command::Put {
+                        key: "snapshot".into(),
+                        value: "forced".into(),
+                    },
+                )
+                .unwrap();
+        }
+
+        let response = state.force_snapshot().await.unwrap();
+        let snapshot_path = tempdir.path().join("node-1-snapshot.json");
+        let command_log_path = tempdir.path().join("node-1-commands.jsonl");
+
+        assert_eq!(
+            response,
+            SnapshotResponse {
+                node_id: 1,
+                durable: true,
+                snapshot_written: true,
+                next_apply: 1,
+                next_propose: 1,
+                last_snapshot_next_apply: 1,
+            }
+        );
+        assert!(snapshot_path.exists());
+        assert_eq!(fs::read_to_string(command_log_path).unwrap(), "");
+        assert_eq!(
+            load_node_state(1, Some(tempdir.path()))
+                .unwrap()
+                .kv
+                .stale_value("snapshot"),
+            Some("forced")
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_admin_endpoint_requires_cluster_token() {
+        let state = two_peer_state();
+        let headers = HeaderMap::new();
+
+        assert!(snapshot_handler(State(state), headers).await.is_err());
     }
 
     #[test]
