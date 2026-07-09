@@ -17,6 +17,13 @@ This runbook describes the operational path supported by the current implementat
 - Use `cluster-status` for a full manifest-wide JSON report without failing the shell command.
 - Use `cluster-doctor` in automation when a non-operational cluster must fail the deployment or recovery step.
 
+## Tracing And Logs
+
+- Run nodes with `RUST_LOG=meerkat_node=info,tower_http=debug` for HTTP request/response tracing.
+- Use `RUST_LOG=meerkat_node=debug,tower_http=debug` only during targeted debugging, because peer RPCs and catch-up traffic can be noisy under load.
+- Keep client and cluster tokens out of log aggregation queries and dashboards. The current tracing layer records request metadata and response outcomes, not request bodies.
+- Correlate client retries with explicit `--request-id` values when reproducing idempotency or CAS behavior.
+
 ## Manifest Reloads
 
 1. Apply the manifest change with the manifest management commands.

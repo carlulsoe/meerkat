@@ -37,12 +37,13 @@ Status:
   - [x] P7b: HMAC-signed peer RPCs with timestamp replay window.
   - [x] P7c: Peer signing key rotation keyrings.
   - [x] P7d: Configurable HTTP request body limits.
-- [ ] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
+- [x] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
   - [x] P8a: Readiness and Prometheus-style metrics endpoints.
   - [x] P8b: Offline durable node backup and restore tooling.
   - [x] P8c: Authenticated online snapshot administration.
   - [x] P8d: Manifest-based cluster status checks.
   - [x] P8e: Operational doctor command and runbook.
+  - [x] P8f: Request tracing documentation and observability closeout.
 - [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
 
 ## 2026-07-09 - P0: Production Target Ledger
@@ -679,6 +680,32 @@ Proof:
 Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P8f: Tracing And Observability Closeout
+
+Scope:
+
+- Documented the runtime HTTP tracing surface and `RUST_LOG` settings in the README.
+- Added runbook guidance for request/response tracing, targeted debug logging, token handling in log aggregation, and client request ID correlation.
+- Marked P8 complete after readiness, metrics, admin maintenance, backup/restore, cluster status, doctor automation, runbooks, and tracing guidance were all covered.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Accepted finding: P8 was marked complete while the new P8f subtask was still unchecked. Fixed by marking P8f complete after its proof passed.
+- Accepted finding: `tower-http` default request/response trace events are emitted at `DEBUG`, so the documented `tower_http=info` filter would not show the claimed request tracing. Fixed README and runbook guidance to use `tower_http=debug`.
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:

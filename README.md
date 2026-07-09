@@ -109,6 +109,7 @@ target/debug/meerkat-node metrics --node http://127.0.0.1:7201
 Peer URLs must use HTTPS unless they are loopback HTTP URLs for local development.
 Token comparison is constant-time, and peer RPCs are bound to configured node IDs plus per-node signing material, but the HTTP transport still needs production TLS/mTLS before internet-facing use.
 Nodes expose unauthenticated `/health`, `/ready`, and `/metrics` endpoints for local load balancers and scrape-based observability. `/ready` returns `503` when the runtime configuration is not ready to serve, and `/metrics` uses Prometheus text format for cluster generation, peer/quorum size, log cursors, snapshot progress, durability mode, and adaptive hedging observations.
+HTTP request tracing is enabled through `tower-http`; set `RUST_LOG=meerkat_node=info,tower_http=debug` to emit per-request spans and response status/latency logs during operations.
 
 Manage future starts from a manifest:
 
