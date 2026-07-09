@@ -41,6 +41,7 @@ Status:
   - [x] P8a: Readiness and Prometheus-style metrics endpoints.
   - [x] P8b: Offline durable node backup and restore tooling.
   - [x] P8c: Authenticated online snapshot administration.
+  - [x] P8d: Manifest-based cluster status checks.
 - [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
 
 ## 2026-07-09 - P0: Production Target Ledger
@@ -613,6 +614,33 @@ Scope:
 - Added focused coverage for durable snapshot writing, command-log compaction, replayability after forced snapshot, and cluster-token enforcement.
 - Extended the live test to force a snapshot on a running node and verify the snapshot file is present.
 - Documented the online snapshot maintenance command in the README.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P8d: Cluster Status Admin Tooling
+
+Scope:
+
+- Added `meerkat-node cluster-status --cluster-config` for manifest-based cluster inspection.
+- Reads the manifest, fetches `/health` and `/ready` from each member, and returns per-member status plus probe errors.
+- Reports reachability, current-generation count, ready current-generation count, quorum reachability, readiness quorum, and all-current-generation state.
+- Added focused summary tests for ready quorum and stale-generation readiness.
+- Extended the live test to verify a three-node manifest reports a ready current-generation quorum.
+- Documented the cluster status command in the README.
 
 Proof:
 

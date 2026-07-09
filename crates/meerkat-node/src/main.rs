@@ -7,10 +7,10 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use meerkat_kv::{Command, LeaseGuard, RequestId, TxnCommand};
 use meerkat_node::{
-    backup_node_data, fetch_health, fetch_metrics, fetch_readiness, force_remote_snapshot,
-    load_cluster_manifest, parse_peer, read_cluster_manifest, read_stale, reload_cluster,
-    restore_node_data, serve, submit_to_any, write_cluster_manifest, ClusterMember, NodeConfig,
-    Placement, DEFAULT_MAX_CLIENT_REQUEST_BYTES, DEFAULT_MAX_PEER_REQUEST_BYTES,
+    backup_node_data, fetch_cluster_status, fetch_health, fetch_metrics, fetch_readiness,
+    force_remote_snapshot, load_cluster_manifest, parse_peer, read_cluster_manifest, read_stale,
+    reload_cluster, restore_node_data, serve, submit_to_any, write_cluster_manifest, ClusterMember,
+    NodeConfig, Placement, DEFAULT_MAX_CLIENT_REQUEST_BYTES, DEFAULT_MAX_PEER_REQUEST_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -186,6 +186,10 @@ enum Commands {
         cluster_config: PathBuf,
         #[arg(long)]
         leader: u64,
+    },
+    ClusterStatus {
+        #[arg(long)]
+        cluster_config: PathBuf,
     },
     ClusterReload {
         #[arg(long)]
@@ -528,6 +532,14 @@ async fn main() -> Result<()> {
             manifest.set_leader(leader)?;
             write_cluster_manifest(&cluster_config, &manifest)?;
             println!("{}", serde_json::to_string_pretty(&manifest)?);
+            Ok(())
+        }
+        Commands::ClusterStatus { cluster_config } => {
+            let manifest = read_cluster_manifest(&cluster_config)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&fetch_cluster_status(&manifest).await?)?
+            );
             Ok(())
         }
         Commands::ClusterReload {

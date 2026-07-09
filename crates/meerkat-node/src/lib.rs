@@ -220,6 +220,32 @@ pub struct SnapshotResponse {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ClusterStatusReport {
+    pub cluster_generation: u64,
+    pub expected_peer_count: usize,
+    pub quorum_size: usize,
+    pub reachable_count: usize,
+    pub ready_count: usize,
+    pub current_generation_count: usize,
+    pub quorum_reachable: bool,
+    pub quorum_ready: bool,
+    pub all_current_generation: bool,
+    pub members: Vec<ClusterMemberStatus>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ClusterMemberStatus {
+    pub id: NodeId,
+    pub url: String,
+    pub reachable: bool,
+    pub ready: bool,
+    pub current_generation: bool,
+    pub health: Option<Health>,
+    pub readiness: Option<Readiness>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct NodeSnapshot {
     next_apply: Slot,
     next_propose: Slot,
@@ -2297,6 +2323,113 @@ pub async fn force_remote_snapshot(node: &str, token: &str) -> Result<SnapshotRe
         .context("decode snapshot response")
 }
 
+pub async fn fetch_cluster_status(manifest: &ClusterManifest) -> Result<ClusterStatusReport> {
+    manifest.validate_static()?;
+    let client = Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .context("build cluster status HTTP client")?;
+    let mut members = Vec::with_capacity(manifest.members.len());
+    for member in &manifest.members {
+        members.push(fetch_member_status(&client, manifest.generation, member).await);
+    }
+    Ok(summarize_cluster_status(manifest.generation, members))
+}
+
+async fn fetch_member_status(
+    client: &Client,
+    cluster_generation: u64,
+    member: &ClusterMember,
+) -> ClusterMemberStatus {
+    let health_result = client
+        .get(format!("{}/health", member.url.trim_end_matches('/')))
+        .send()
+        .await
+        .context("fetch health")
+        .and_then(|response| response.error_for_status().context("health status"));
+    let health = match health_result {
+        Ok(response) => match response.json::<Health>().await.context("decode health") {
+            Ok(health) => Some(health),
+            Err(error) => {
+                return ClusterMemberStatus {
+                    id: member.id,
+                    url: member.url.clone(),
+                    reachable: false,
+                    ready: false,
+                    current_generation: false,
+                    health: None,
+                    readiness: None,
+                    error: Some(error.to_string()),
+                };
+            }
+        },
+        Err(error) => {
+            return ClusterMemberStatus {
+                id: member.id,
+                url: member.url.clone(),
+                reachable: false,
+                ready: false,
+                current_generation: false,
+                health: None,
+                readiness: None,
+                error: Some(error.to_string()),
+            };
+        }
+    };
+    let readiness = match client
+        .get(format!("{}/ready", member.url.trim_end_matches('/')))
+        .send()
+        .await
+        .context("fetch readiness")
+    {
+        Ok(response) => response.json::<Readiness>().await.ok(),
+        Err(_) => None,
+    };
+    let current_generation = health
+        .as_ref()
+        .is_some_and(|health| health.cluster_generation == cluster_generation);
+    let ready = readiness.as_ref().is_some_and(|readiness| readiness.ready);
+    ClusterMemberStatus {
+        id: member.id,
+        url: member.url.clone(),
+        reachable: true,
+        ready,
+        current_generation,
+        health,
+        readiness,
+        error: None,
+    }
+}
+
+fn summarize_cluster_status(
+    cluster_generation: u64,
+    members: Vec<ClusterMemberStatus>,
+) -> ClusterStatusReport {
+    let expected_peer_count = members.len();
+    let quorum_size = quorum_size(expected_peer_count);
+    let reachable_count = members.iter().filter(|member| member.reachable).count();
+    let ready_count = members
+        .iter()
+        .filter(|member| member.ready && member.current_generation)
+        .count();
+    let current_generation_count = members
+        .iter()
+        .filter(|member| member.current_generation)
+        .count();
+    ClusterStatusReport {
+        cluster_generation,
+        expected_peer_count,
+        quorum_size,
+        reachable_count,
+        ready_count,
+        current_generation_count,
+        quorum_reachable: reachable_count >= quorum_size,
+        quorum_ready: ready_count >= quorum_size,
+        all_current_generation: current_generation_count == expected_peer_count,
+        members,
+    }
+}
+
 async fn health(State(state): State<AppState>) -> Json<Health> {
     let config = state.config();
     let inner = state.inner.lock().await;
@@ -3061,6 +3194,70 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(!readiness.ready);
         assert!(!readiness.leader_known);
+    }
+
+    #[test]
+    fn cluster_status_summary_reports_ready_quorum() {
+        let report = summarize_cluster_status(
+            4,
+            vec![
+                cluster_member_status(1, true, true, true),
+                cluster_member_status(2, true, true, true),
+                cluster_member_status(3, true, false, true),
+            ],
+        );
+
+        assert_eq!(report.cluster_generation, 4);
+        assert_eq!(report.expected_peer_count, 3);
+        assert_eq!(report.quorum_size, 2);
+        assert_eq!(report.reachable_count, 3);
+        assert_eq!(report.ready_count, 2);
+        assert_eq!(report.current_generation_count, 3);
+        assert!(report.quorum_reachable);
+        assert!(report.quorum_ready);
+        assert!(report.all_current_generation);
+    }
+
+    #[test]
+    fn cluster_status_summary_requires_current_ready_quorum() {
+        let report = summarize_cluster_status(
+            7,
+            vec![
+                cluster_member_status(1, true, true, true),
+                cluster_member_status(2, true, true, false),
+                cluster_member_status(3, false, false, false),
+            ],
+        );
+
+        assert_eq!(report.quorum_size, 2);
+        assert_eq!(report.reachable_count, 2);
+        assert_eq!(report.ready_count, 1);
+        assert_eq!(report.current_generation_count, 1);
+        assert!(report.quorum_reachable);
+        assert!(!report.quorum_ready);
+        assert!(!report.all_current_generation);
+    }
+
+    fn cluster_member_status(
+        id: NodeId,
+        reachable: bool,
+        ready: bool,
+        current_generation: bool,
+    ) -> ClusterMemberStatus {
+        ClusterMemberStatus {
+            id,
+            url: format!("http://127.0.0.1:720{id}"),
+            reachable,
+            ready,
+            current_generation,
+            health: None,
+            readiness: None,
+            error: if reachable {
+                None
+            } else {
+                Some("fetch health".into())
+            },
+        }
     }
 
     #[tokio::test]

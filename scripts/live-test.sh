@@ -104,6 +104,10 @@ curl -fsS "http://127.0.0.1:7201/metrics" | tee "$LOG_DIR/metrics.out" >/dev/nul
 grep -q 'meerkat_cluster_generation 4' "$LOG_DIR/metrics.out"
 grep -q 'meerkat_peer_count 3' "$LOG_DIR/metrics.out"
 grep -q 'meerkat_quorum_size 2' "$LOG_DIR/metrics.out"
+"$BIN" cluster-status --cluster-config "$CLUSTER_CONFIG" | tee "$LOG_DIR/cluster-status.out" >/dev/null
+grep -q '"reachable_count": 3' "$LOG_DIR/cluster-status.out"
+grep -q '"quorum_ready": true' "$LOG_DIR/cluster-status.out"
+grep -q '"all_current_generation": true' "$LOG_DIR/cluster-status.out"
 "$BIN" cluster-join --cluster-config "$CLUSTER_CONFIG" --id 4 --url http://127.0.0.1:7204 --region local --zone d >"$LOG_DIR/cluster-live-join-4.out"
 "$BIN" cluster-remove --cluster-config "$CLUSTER_CONFIG" --id 4 >"$LOG_DIR/cluster-live-remove-4.out"
 "$BIN" cluster-reload --node http://127.0.0.1:7201 --cluster-token "$CLUSTER_TOKEN" | tee "$LOG_DIR/cluster-reload.out"
