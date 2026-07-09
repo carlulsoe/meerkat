@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use meerkat_kv::{Command, RequestId};
+use meerkat_kv::{Command, RequestId, TxnCommand};
 use meerkat_node::{fetch_health, parse_peer, read_stale, serve, submit_to_any, NodeConfig};
 
 #[derive(Debug, Parser)]
@@ -50,6 +50,12 @@ enum Commands {
         nodes: Vec<String>,
         #[arg(required = true)]
         pairs: Vec<String>,
+    },
+    Txn {
+        #[arg(long = "node", required = true)]
+        nodes: Vec<String>,
+        #[arg(required = true)]
+        ops: Vec<String>,
     },
     Get {
         #[arg(long = "node", required = true)]
@@ -168,6 +174,23 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Commands::Txn { nodes, ops } => {
+            let commands = ops
+                .iter()
+                .map(|op| parse_txn_op(op))
+                .collect::<Result<Vec<_>>>()?;
+            print_response(
+                submit_to_any(
+                    &nodes,
+                    required_token(cli.token.as_deref())?,
+                    request_id,
+                    Command::Transaction { commands },
+                    hedge_delay,
+                )
+                .await,
+            );
+            Ok(())
+        }
         Commands::Get { nodes, key } => {
             print_response(
                 submit_to_any(
@@ -272,6 +295,44 @@ fn generate_request_id() -> String {
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
     format!("{}:{timestamp}", std::process::id())
+}
+
+fn parse_txn_op(raw: &str) -> Result<TxnCommand> {
+    if let Some(pair) = raw.strip_prefix("put:") {
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("txn put entries must be put:key=value"))?;
+        return Ok(TxnCommand::Put {
+            key: key.to_string(),
+            value: value.to_string(),
+        });
+    }
+
+    if let Some(rest) = raw.strip_prefix("cas:") {
+        let (key, check) = rest
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("txn cas entries must be cas:key:expected=value"))?;
+        let (expected, value) = check
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("txn cas entries must be cas:key:expected=value"))?;
+        return Ok(TxnCommand::CompareAndSwap {
+            key: key.to_string(),
+            expected: parse_optional_value(expected),
+            value: value.to_string(),
+        });
+    }
+
+    Err(anyhow::anyhow!(
+        "txn entries must be put:key=value or cas:key:expected=value"
+    ))
+}
+
+fn parse_optional_value(raw: &str) -> Option<String> {
+    if raw == "_" {
+        None
+    } else {
+        Some(raw.to_string())
+    }
 }
 
 fn print_response<T: std::fmt::Debug>(response: Result<T>) {

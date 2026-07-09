@@ -59,6 +59,7 @@ target/debug/meerkat-node put --node http://127.0.0.1:7201 alpha one
 target/debug/meerkat-node put --node http://127.0.0.1:7201 --node http://127.0.0.1:7202 beta two
 target/debug/meerkat-node --request-id client-a:42 cas --node http://127.0.0.1:7203 alpha --expected one three
 target/debug/meerkat-node batch-put --node http://127.0.0.1:7201 gamma=three delta=four
+target/debug/meerkat-node txn --node http://127.0.0.1:7201 cas:alpha:three=four put:epsilon=five
 target/debug/meerkat-node get --node http://127.0.0.1:7202 alpha
 target/debug/meerkat-node cas --node http://127.0.0.1:7203 alpha --expected one two
 target/debug/meerkat-node lease-acquire --node http://127.0.0.1:7202 writer node-a 1

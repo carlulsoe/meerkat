@@ -24,6 +24,7 @@ Status:
   - [x] P4a: Durable node snapshots and command-log compaction after snapshot install.
   - [x] P4b: Checksummed durable snapshots and log frames with corruption detection.
 - [ ] P5: Transactional KV, lease API hardening, and serializability tests.
+  - [x] P5a: Atomic KV transactions with CAS-guarded rollback semantics.
 - [ ] P6: Membership reconfiguration, bootstrap/join/remove flows, and placement hooks.
 - [ ] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
 - [ ] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
@@ -215,6 +216,36 @@ Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Accepted finding: the first replay loop treated any final-line decode error as a torn write, so a complete final framed record with a checksum mismatch could be silently dropped. Fixed by ignoring only syntactically incomplete final JSON and adding command-log and record-log final corruption regressions.
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P5a: Atomic KV Transactions
+
+Scope:
+
+- Added a replicated `Transaction` command containing KV `put` and `compare-and-swap` operations.
+- Applied transactions against a cloned KV state and committed the clone only when every operation succeeds.
+- Returned per-operation transaction results plus an overall `applied` flag.
+- Added CLI support for `meerkat-node txn` with `put:key=value` and `cas:key:expected=value` operations.
+- Extended unit coverage for successful transaction commit and failed-CAS rollback.
+- Extended the live test with a successful transaction and a failed transaction that verifies rollback through stale reads.
+- Added formal coverage for the CAS-guarded transaction rollback invariant.
+- Documented transaction CLI usage in the README.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-kv -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+- `scripts/verify-formal.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:

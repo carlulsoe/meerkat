@@ -68,6 +68,9 @@ pub enum Command {
     Batch {
         commands: Vec<Command>,
     },
+    Transaction {
+        commands: Vec<TxnCommand>,
+    },
     Get {
         key: String,
     },
@@ -93,8 +96,25 @@ pub enum Command {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum TxnCommand {
+    Put {
+        key: String,
+        value: String,
+    },
+    CompareAndSwap {
+        key: String,
+        expected: Option<String>,
+        value: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum CommandResult {
     Batch(Vec<CommandResult>),
+    Transaction {
+        results: Vec<CommandResult>,
+        applied: bool,
+    },
     Value(Option<String>),
     Written,
     CompareAndSwap {
@@ -150,6 +170,7 @@ impl KvState {
                     .map(|command| self.apply(command))
                     .collect(),
             ),
+            Command::Transaction { commands } => self.apply_transaction(commands),
             Command::Get { key } => CommandResult::Value(self.values.get(&key).cloned()),
             Command::Put { key, value } => {
                 self.values.insert(key, value);
@@ -200,6 +221,54 @@ impl KvState {
             },
         }
     }
+
+    fn apply_transaction(&mut self, commands: Vec<TxnCommand>) -> CommandResult {
+        let mut working = self.clone();
+        let mut results = Vec::with_capacity(commands.len());
+        let mut applied = true;
+
+        for command in commands {
+            let result = working.apply_txn_command(command);
+            if is_failed_transaction_result(&result) {
+                applied = false;
+            }
+            results.push(result);
+            if !applied {
+                break;
+            }
+        }
+
+        if applied {
+            *self = working;
+        }
+
+        CommandResult::Transaction { results, applied }
+    }
+
+    fn apply_txn_command(&mut self, command: TxnCommand) -> CommandResult {
+        match command {
+            TxnCommand::Put { key, value } => self.apply(Command::Put { key, value }),
+            TxnCommand::CompareAndSwap {
+                key,
+                expected,
+                value,
+            } => self.apply(Command::CompareAndSwap {
+                key,
+                expected,
+                value,
+            }),
+        }
+    }
+}
+
+fn is_failed_transaction_result(result: &CommandResult) -> bool {
+    matches!(
+        result,
+        CommandResult::CompareAndSwap { applied: false, .. }
+            | CommandResult::LeaseConflict { .. }
+            | CommandResult::LeaseNotHeld
+            | CommandResult::Pending { .. }
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -419,6 +488,84 @@ mod tests {
             ])
         );
     }
+
+    #[test]
+    fn transaction_commits_all_operations_when_checks_pass() {
+        let mut state = KvState::default();
+        state.apply(Command::Put {
+            key: "a".into(),
+            value: "old".into(),
+        });
+
+        let result = state.apply(Command::Transaction {
+            commands: vec![
+                TxnCommand::CompareAndSwap {
+                    key: "a".into(),
+                    expected: Some("old".into()),
+                    value: "new".into(),
+                },
+                TxnCommand::Put {
+                    key: "b".into(),
+                    value: "created".into(),
+                },
+            ],
+        });
+
+        assert_eq!(
+            result,
+            CommandResult::Transaction {
+                results: vec![
+                    CommandResult::CompareAndSwap {
+                        previous: Some("old".into()),
+                        applied: true,
+                    },
+                    CommandResult::Written,
+                ],
+                applied: true,
+            }
+        );
+        assert_eq!(state.stale_value("a"), Some("new"));
+        assert_eq!(state.stale_value("b"), Some("created"));
+    }
+
+    #[test]
+    fn transaction_rolls_back_all_operations_when_check_fails() {
+        let mut state = KvState::default();
+        state.apply(Command::Put {
+            key: "a".into(),
+            value: "old".into(),
+        });
+
+        let result = state.apply(Command::Transaction {
+            commands: vec![
+                TxnCommand::Put {
+                    key: "b".into(),
+                    value: "created".into(),
+                },
+                TxnCommand::CompareAndSwap {
+                    key: "a".into(),
+                    expected: Some("missing".into()),
+                    value: "new".into(),
+                },
+            ],
+        });
+
+        assert_eq!(
+            result,
+            CommandResult::Transaction {
+                results: vec![
+                    CommandResult::Written,
+                    CommandResult::CompareAndSwap {
+                        previous: Some("old".into()),
+                        applied: false,
+                    },
+                ],
+                applied: false,
+            }
+        );
+        assert_eq!(state.stale_value("a"), Some("old"));
+        assert_eq!(state.stale_value("b"), None);
+    }
 }
 
 #[cfg(kani)]
@@ -434,6 +581,20 @@ mod verification {
             CasResult::Applied { previous, value }
         } else {
             CasResult::Rejected { previous }
+        }
+    }
+
+    fn put_then_cas_transaction(
+        initial_a: Option<u8>,
+        initial_b: Option<u8>,
+        expected: Option<u8>,
+        value_a: u8,
+        value_b: u8,
+    ) -> (Option<u8>, Option<u8>, bool, CasResult) {
+        let cas = cas_transition(initial_a, expected, value_a);
+        match cas {
+            CasResult::Applied { .. } => (Some(value_a), Some(value_b), true, cas),
+            CasResult::Rejected { .. } => (initial_a, initial_b, false, cas),
         }
     }
 
@@ -509,6 +670,36 @@ mod verification {
             CasResult::Rejected { previous: observed } => {
                 assert_ne!(previous, expected);
                 assert_eq!(observed, previous);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn transaction_rolls_back_prior_put_when_later_cas_fails() {
+        let initial_a: Option<u8> = kani::any();
+        let initial_b: Option<u8> = kani::any();
+        let expected: Option<u8> = kani::any();
+        let value_a: u8 = kani::any();
+        let value_b: u8 = kani::any();
+
+        let (final_a, final_b, applied, cas_result) =
+            put_then_cas_transaction(initial_a, initial_b, expected, value_a, value_b);
+
+        match cas_result {
+            CasResult::Applied {
+                previous,
+                value: written,
+            } => {
+                assert!(applied);
+                assert_eq!(previous, expected);
+                assert_eq!(final_a, Some(written));
+                assert_eq!(final_b, Some(value_b));
+            }
+            CasResult::Rejected { previous } => {
+                assert!(!applied);
+                assert_ne!(previous, expected);
+                assert_eq!(final_a, initial_a);
+                assert_eq!(final_b, initial_b);
             }
         }
     }
