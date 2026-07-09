@@ -78,7 +78,7 @@ pub struct NodeConfig {
     pub cluster_token: String,
     pub client_token: String,
     pub node_signing_key: String,
-    pub peer_signing_keys: HashMap<NodeId, String>,
+    pub peer_signing_keys: HashMap<NodeId, Vec<String>>,
     pub data_dir: Option<PathBuf>,
     pub cluster_config_path: Option<PathBuf>,
     pub peers: Vec<Peer>,
@@ -1252,11 +1252,20 @@ fn validate_node_config(config: &NodeConfig) -> Result<()> {
         bail!("node signing key must be non-empty when remote peers are configured");
     }
     for peer_id in &remote_peers {
-        let Some(key) = config.peer_signing_keys.get(peer_id) else {
+        let Some(keys) = config.peer_signing_keys.get(peer_id) else {
             bail!("missing signing key for peer node id {peer_id}");
         };
-        if key.trim().is_empty() {
-            bail!("signing key for peer node id {peer_id} must be non-empty");
+        if keys.is_empty() {
+            bail!("at least one signing key for peer node id {peer_id} is required");
+        }
+        let mut seen = HashSet::with_capacity(keys.len());
+        for key in keys {
+            if key.trim().is_empty() {
+                bail!("signing key for peer node id {peer_id} must be non-empty");
+            }
+            if !seen.insert(key) {
+                bail!("duplicate signing key for peer node id {peer_id}");
+            }
         }
     }
     for peer_id in config.peer_signing_keys.keys() {
@@ -1942,7 +1951,7 @@ fn ensure_signed_cluster_peer_bytes(
 ) -> Result<NodeId> {
     let node_id = ensure_cluster_peer(state, headers)?;
     let config = state.config();
-    let key = config
+    let keys = config
         .peer_signing_keys
         .get(&node_id)
         .ok_or_else(|| anyhow!("missing signing key for peer node id {node_id}"))?;
@@ -1961,8 +1970,12 @@ fn ensure_signed_cluster_peer_bytes(
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| anyhow!("missing peer request signature"))?;
     let actual = decode_hex(signature)?;
-    let expected = sign_peer_request(key, method, path, node_id, timestamp, body)?;
-    if !constant_time_eq(&actual, &expected) {
+    let mut matched = false;
+    for key in keys {
+        let expected = sign_peer_request(key, method, path, node_id, timestamp, body)?;
+        matched |= constant_time_eq(&actual, &expected);
+    }
+    if !matched {
         bail!("invalid peer request signature");
     }
     Ok(node_id)
@@ -2096,10 +2109,15 @@ mod tests {
         }
     }
 
-    fn signing_keys(keys: &[(NodeId, &str)]) -> HashMap<NodeId, String> {
-        keys.iter()
-            .map(|(id, key)| (*id, (*key).to_string()))
-            .collect()
+    fn signing_keys(keys: &[(NodeId, &str)]) -> HashMap<NodeId, Vec<String>> {
+        let mut parsed = HashMap::new();
+        for (id, key) in keys {
+            parsed
+                .entry(*id)
+                .or_insert_with(Vec::new)
+                .push((*key).to_string());
+        }
+        parsed
     }
 
     fn two_peer_state() -> AppState {
@@ -2215,6 +2233,34 @@ mod tests {
 
         assert_eq!(
             ensure_signed_cluster_peer(&state, &headers, "POST", "/apply", &request).unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn signed_cluster_peer_accepts_rotated_verifier_keyring() {
+        let state = two_peer_state();
+        state
+            .config
+            .lock()
+            .unwrap()
+            .peer_signing_keys
+            .insert(2, vec!["node-2-old-key".into(), "node-2-key".into()]);
+        let request = ApplyRequest {
+            slot: 7,
+            command: Command::Get { key: "k".into() },
+        };
+        let body = serde_json::to_vec(&request).unwrap();
+        let old_headers = signed_cluster_headers(2, "node-2-old-key", "POST", "/apply", &body);
+        let current_headers = signed_cluster_headers(2, "node-2-key", "POST", "/apply", &body);
+
+        assert_eq!(
+            ensure_signed_cluster_peer(&state, &old_headers, "POST", "/apply", &request).unwrap(),
+            2
+        );
+        assert_eq!(
+            ensure_signed_cluster_peer(&state, &current_headers, "POST", "/apply", &request)
+                .unwrap(),
             2
         );
     }

@@ -478,13 +478,15 @@ fn parse_peer_signing_key(raw: &str) -> Result<(u64, String)> {
     Ok((id, key.to_string()))
 }
 
-fn parse_peer_signing_keys(raws: &[String]) -> Result<HashMap<u64, String>> {
+fn parse_peer_signing_keys(raws: &[String]) -> Result<HashMap<u64, Vec<String>>> {
     let mut parsed = HashMap::with_capacity(raws.len());
     for raw in raws {
         let (id, key) = parse_peer_signing_key(raw)?;
-        if parsed.insert(id, key).is_some() {
+        let keys = parsed.entry(id).or_insert_with(Vec::new);
+        if keys.iter().any(|existing| existing == &key) {
             bail!("duplicate peer signing key for node id {id}");
         }
+        keys.push(key);
     }
     Ok(parsed)
 }
@@ -615,6 +617,33 @@ mod tests {
             panic!("expected serve command");
         };
         assert!(node_signing_key.is_empty());
+    }
+
+    #[test]
+    fn parses_repeated_peer_signing_keys_for_rotation() {
+        let keys = parse_peer_signing_keys(&[
+            "2=old-node-2-key".into(),
+            "2=current-node-2-key".into(),
+            "3=node-3-key".into(),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            keys.get(&2).unwrap(),
+            &vec![
+                "old-node-2-key".to_string(),
+                "current-node-2-key".to_string()
+            ]
+        );
+        assert_eq!(keys.get(&3).unwrap(), &vec!["node-3-key".to_string()]);
+    }
+
+    #[test]
+    fn rejects_duplicate_peer_signing_key_value() {
+        let result =
+            parse_peer_signing_keys(&["2=same-node-2-key".into(), "2=same-node-2-key".into()]);
+
+        assert!(result.is_err());
     }
 
     #[test]

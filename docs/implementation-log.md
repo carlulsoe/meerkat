@@ -35,6 +35,7 @@ Status:
 - [ ] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
   - [x] P7a: Configured node identity binding for peer-only RPCs.
   - [x] P7b: HMAC-signed peer RPCs with timestamp replay window.
+  - [x] P7c: Peer signing key rotation keyrings.
 - [ ] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
 - [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
 
@@ -474,6 +475,34 @@ Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Accepted finding: `meerkat-node serve` required `--node-signing-key` at the Clap layer even for self-only local configurations. Fixed by defaulting the CLI value to empty and adding a parser regression test so `validate_node_config` owns the remote-peer requirement.
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P7c: Peer Signing Key Rotation
+
+Scope:
+
+- Changed peer verifier configuration from one key per remote node to a per-node keyring.
+- Allowed repeated `--peer-signing-key id=key` arguments for rolling rotation while rejecting duplicate exact key values.
+- Kept outbound peer RPC signing on one local `--node-signing-key`.
+- Verified inbound peer RPC signatures against every configured verifier key for the claimed remote node.
+- Added focused unit coverage for parser grouping, duplicate key rejection, and accepting old plus current peer verifier keys.
+- Extended the live test so node 1 accepts a peer-only request signed with node 2's old verifier key while normal traffic continues to use node 2's current signing key.
+- Documented the operator rotation flow and kept signing material out of the cluster manifest.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:
