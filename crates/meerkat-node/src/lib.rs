@@ -493,12 +493,7 @@ impl AppState {
                 leader: guard.leader,
             });
         }
-        if sorted_peer_ids(&peers) != sorted_peer_ids(&guard.peers) {
-            bail!(
-                "runtime reload cannot change membership until joint reconfiguration is implemented"
-            );
-        }
-
+        ensure_reload_quorum_intersection(&guard.peers, &peers)?;
         let previous_generation = guard.cluster_generation;
         let mut updated = guard.clone();
         updated.cluster_generation = generation;
@@ -1539,24 +1534,41 @@ fn validate_node_config(config: &NodeConfig) -> Result<()> {
             }
         }
     }
-    for peer_id in config.peer_signing_keys.keys() {
+    for (peer_id, keys) in &config.peer_signing_keys {
         if *peer_id == config.id {
             bail!(
                 "peer signing keys must not include this node id {}",
                 config.id
             );
         }
-        if !remote_peers.contains(peer_id) {
-            bail!("signing key configured for unknown peer node id {peer_id}");
+        if keys.is_empty() {
+            bail!("at least one signing key for peer node id {peer_id} is required");
+        }
+        let mut seen = HashSet::with_capacity(keys.len());
+        for key in keys {
+            if key.trim().is_empty() {
+                bail!("signing key for peer node id {peer_id} must be non-empty");
+            }
+            if !seen.insert(key) {
+                bail!("duplicate signing key for peer node id {peer_id}");
+            }
         }
     }
     Ok(())
 }
 
-fn sorted_peer_ids(peers: &[Peer]) -> Vec<NodeId> {
-    let mut ids = peers.iter().map(|peer| peer.id).collect::<Vec<_>>();
-    ids.sort_unstable();
-    ids
+fn ensure_reload_quorum_intersection(current: &[Peer], next: &[Peer]) -> Result<()> {
+    let current_ids = current.iter().map(|peer| peer.id).collect::<HashSet<_>>();
+    let next_ids = next.iter().map(|peer| peer.id).collect::<HashSet<_>>();
+    let union_size = current_ids.union(&next_ids).count();
+    let current_quorum = quorum_size(current.len());
+    let next_quorum = quorum_size(next.len());
+    if current_quorum + next_quorum <= union_size {
+        bail!(
+            "runtime reload member set does not guarantee old/new quorum intersection; apply smaller add/remove steps"
+        );
+    }
+    Ok(())
 }
 
 fn node_data_files(id: NodeId, dir: &FsPath) -> [(&'static str, PathBuf); 3] {
@@ -3956,7 +3968,82 @@ mod tests {
     }
 
     #[test]
-    fn reload_cluster_manifest_rejects_member_set_changes_without_joint_reconfiguration() {
+    fn reload_cluster_manifest_adopts_member_set_changes_with_preprovisioned_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cluster.json");
+        write_cluster_manifest(
+            &path,
+            &ClusterManifest {
+                generation: 2,
+                leader: Some(1),
+                members: vec![
+                    ClusterMember {
+                        id: 1,
+                        url: "http://127.0.0.1:7201".into(),
+                        placement: None,
+                    },
+                    ClusterMember {
+                        id: 2,
+                        url: "http://127.0.0.1:7202".into(),
+                        placement: None,
+                    },
+                    ClusterMember {
+                        id: 3,
+                        url: "http://127.0.0.1:7203".into(),
+                        placement: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        let state = AppState::new(NodeConfig {
+            id: 1,
+            leader: Some(1),
+            cluster_generation: 1,
+            hedge_delay: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            node_signing_key: "node-1-key".into(),
+            peer_signing_keys: signing_keys(&[(2, "node-2-key"), (3, "node-3-key")]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
+            data_dir: None,
+            cluster_config_path: Some(path),
+            outbound_tls: OutboundTlsConfig::default(),
+            peers: vec![
+                Peer {
+                    id: 1,
+                    url: "http://127.0.0.1:7201".into(),
+                },
+                Peer {
+                    id: 2,
+                    url: "http://127.0.0.1:7202".into(),
+                },
+            ],
+        })
+        .unwrap();
+
+        let response = state.reload_cluster_manifest().unwrap();
+        let config = state.config();
+        assert_eq!(
+            response,
+            ReloadClusterResponse {
+                previous_generation: 1,
+                current_generation: 2,
+                reloaded: true,
+                peer_count: 3,
+                leader: Some(1),
+            }
+        );
+        assert_eq!(config.cluster_generation, 2);
+        assert_eq!(
+            config.peers.iter().map(|peer| peer.id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn reload_cluster_manifest_rejects_new_member_without_preprovisioned_key() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cluster.json");
         write_cluster_manifest(
@@ -4011,12 +4098,90 @@ mod tests {
         })
         .unwrap();
 
-        assert!(state.reload_cluster_manifest().is_err());
+        let error = state.reload_cluster_manifest().unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("missing signing key for peer node id 3"));
         let config = state.config();
         assert_eq!(config.cluster_generation, 1);
         assert_eq!(
             config.peers.iter().map(|peer| peer.id).collect::<Vec<_>>(),
             vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn reload_cluster_manifest_rejects_member_set_without_quorum_intersection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cluster.json");
+        write_cluster_manifest(
+            &path,
+            &ClusterManifest {
+                generation: 2,
+                leader: Some(1),
+                members: vec![
+                    ClusterMember {
+                        id: 1,
+                        url: "http://127.0.0.1:7201".into(),
+                        placement: None,
+                    },
+                    ClusterMember {
+                        id: 4,
+                        url: "http://127.0.0.1:7204".into(),
+                        placement: None,
+                    },
+                    ClusterMember {
+                        id: 5,
+                        url: "http://127.0.0.1:7205".into(),
+                        placement: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        let state = AppState::new(NodeConfig {
+            id: 1,
+            leader: Some(1),
+            cluster_generation: 1,
+            hedge_delay: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            node_signing_key: "node-1-key".into(),
+            peer_signing_keys: signing_keys(&[
+                (2, "node-2-key"),
+                (3, "node-3-key"),
+                (4, "node-4-key"),
+                (5, "node-5-key"),
+            ]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
+            data_dir: None,
+            cluster_config_path: Some(path),
+            outbound_tls: OutboundTlsConfig::default(),
+            peers: vec![
+                Peer {
+                    id: 1,
+                    url: "http://127.0.0.1:7201".into(),
+                },
+                Peer {
+                    id: 2,
+                    url: "http://127.0.0.1:7202".into(),
+                },
+                Peer {
+                    id: 3,
+                    url: "http://127.0.0.1:7203".into(),
+                },
+            ],
+        })
+        .unwrap();
+
+        let error = state.reload_cluster_manifest().unwrap_err();
+        assert!(error.to_string().contains("quorum intersection"));
+        let config = state.config();
+        assert_eq!(config.cluster_generation, 1);
+        assert_eq!(
+            config.peers.iter().map(|peer| peer.id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
         );
     }
 

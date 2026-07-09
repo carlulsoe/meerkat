@@ -35,12 +35,15 @@ This runbook describes the operational path supported by the current implementat
 
 ## Manifest Reloads
 
-1. Apply the manifest change with the manifest management commands.
-2. Run `cluster-show` and inspect the incremented generation.
-3. Run `cluster-reload --node <url> --cluster-token <token>` on each running node.
-4. Run `cluster-doctor --cluster-config <path>` and confirm every member reports the current generation.
+1. Pre-provision verifier keys for any joining member on every existing node with `--peer-signing-key <joining-id>=<key>`.
+2. Apply the manifest change with the manifest management commands.
+3. Start any joining node from the updated manifest.
+4. Run `cluster-show` and inspect the incremented generation.
+5. Run `cluster-reload --node <url> --cluster-token <token>` on each retained running node.
+6. Stop removed nodes after the retained members have reloaded.
+7. Run `cluster-doctor --cluster-config <path>` and confirm every member reports the current generation.
 
-Runtime reloads intentionally reject member-set changes until joint reconfiguration and membership epochs are implemented. For now, use reloads for same-member generation updates such as leader changes and metadata corrections.
+Runtime reloads reject older manifest generations, reject new active remote members unless their verifier key material was already configured, and reject member-set jumps whose old/new majorities can be disjoint. This supports controlled add/remove workflows from a manifest, but it is still an operator-coordinated step; consensus-level membership epochs and joint/rolling reconfiguration remain open production hardening work.
 
 ## Signing Key Rotation
 

@@ -32,6 +32,7 @@ Status:
   - [x] P6b: Validated manifest join/remove/leader workflows with atomic persistence.
   - [x] P6c: Manifest membership generations exposed at runtime.
   - [x] P6d: Admin runtime manifest reload with generation guard.
+  - [x] P6e: Runtime member-set manifest adoption with pre-provisioned peer identity.
 - [ ] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
   - [x] P7a: Configured node identity binding for peer-only RPCs.
   - [x] P7b: HMAC-signed peer RPCs with timestamp replay window.
@@ -428,6 +429,34 @@ Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Accepted finding: unrestricted runtime member-set replacement could create disjoint old/new quorums before joint reconfiguration exists. Fixed by rejecting member ID changes during reload and adding coverage.
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P6e: Runtime Member-Set Manifest Adoption
+
+Scope:
+
+- Changed `cluster-reload` to adopt newer manifest member-set changes instead of rejecting all changed member IDs.
+- Kept reload guarded by manifest generation, static manifest validation, local-node membership, old/new majority quorum intersection, and full runtime `NodeConfig` validation.
+- Allowed future peer verifier keys to be pre-provisioned before a member joins, while still rejecting self keys, empty keys, duplicate keys, and active remote peers without verifier material.
+- Added unit coverage for successful member-set adoption with pre-provisioned keys, rejection when a new active member lacks verifier keys, and rejection when old/new member sets do not guarantee quorum intersection.
+- Extended the live test to add a fourth node, start it from the new manifest, reload the original nodes to four-member quorum, verify cluster status, then remove the fourth node and reload back to three members.
+- Updated README and operations runbook guidance for add/remove reload workflows and the remaining coordinated membership-epoch gap.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Accepted finding: allowing arbitrary member-set replacement could create disjoint old/new majorities and break consensus safety during rolling reloads. Fixed by requiring old/new quorum intersection before applying a runtime member-set change and adding regression coverage.
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:
