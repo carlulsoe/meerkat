@@ -7,6 +7,14 @@ LOG_DIR="$(mktemp -d)"
 DATA_DIR="$LOG_DIR/data"
 
 cleanup() {
+  status="$?"
+  if [ "$status" -ne 0 ]; then
+    for log in "$LOG_DIR"/node*.log; do
+      [ -f "$log" ] || continue
+      printf '%s\n' "=== $log ===" >&2
+      tail -n 80 "$log" >&2 || true
+    done
+  fi
   for pid in ${PIDS:-}; do
     kill "$pid" 2>/dev/null || true
   done
@@ -51,18 +59,32 @@ done
 "$BIN" lease-acquire --node http://127.0.0.1:7202 writer node-a 1 | tee "$LOG_DIR/lease-a.out"
 "$BIN" lease-acquire --node http://127.0.0.1:7203 writer node-b 1 | tee "$LOG_DIR/lease-b.out"
 "$BIN" put --node http://127.0.0.1:7201 'slash/key' pathvalue | tee "$LOG_DIR/put-slash.out"
+"$BIN" put --node http://127.0.0.1:7202 --node http://127.0.0.1:7203 hedged value | tee "$LOG_DIR/put-hedged.out"
+"$BIN" batch-put --node http://127.0.0.1:7201 batch/a=one batch/b=two | tee "$LOG_DIR/batch-put.out"
+"$BIN" put --node http://127.0.0.1:7201 idem zero | tee "$LOG_DIR/put-idem.out"
+"$BIN" --request-id retry-cas cas --node http://127.0.0.1:7202 idem --expected zero once | tee "$LOG_DIR/cas-idem-a.out"
+"$BIN" put --node http://127.0.0.1:7201 idem changed | tee "$LOG_DIR/put-idem-changed.out"
+"$BIN" --request-id retry-cas cas --node http://127.0.0.1:7203 idem --expected zero once | tee "$LOG_DIR/cas-idem-b.out"
 
 grep -q 'fast_path: true' "$LOG_DIR/put.out"
 grep -q '"one"' "$LOG_DIR/get.out"
 grep -q 'applied: true' "$LOG_DIR/cas.out"
 grep -q 'LeaseAcquired' "$LOG_DIR/lease-a.out"
 grep -q 'LeaseConflict' "$LOG_DIR/lease-b.out"
+grep -q '"value"' "$LOG_DIR/put-hedged.out"
+grep -q 'Batch' "$LOG_DIR/batch-put.out"
+grep -q 'applied: true' "$LOG_DIR/cas-idem-a.out"
+grep -q 'applied: true' "$LOG_DIR/cas-idem-b.out"
 
 for port in 7201 7202 7203; do
   value="$("$BIN" stale-get --node "http://127.0.0.1:$port" alpha)"
   test "$value" = 'Some("two")'
 done
 test "$("$BIN" stale-get --node http://127.0.0.1:7201 'slash/key')" = 'Some("pathvalue")'
+test "$("$BIN" stale-get --node http://127.0.0.1:7202 hedged)" = 'Some("value")'
+test "$("$BIN" stale-get --node http://127.0.0.1:7203 batch/a)" = 'Some("one")'
+test "$("$BIN" stale-get --node http://127.0.0.1:7203 batch/b)" = 'Some("two")'
+test "$("$BIN" stale-get --node http://127.0.0.1:7203 idem)" = 'Some("changed")'
 
 kill "$PID1"
 wait "$PID1" 2>/dev/null || true
@@ -76,6 +98,22 @@ for _ in $(seq 1 100); do
   sleep 0.05
 done
 test "$("$BIN" stale-get --node http://127.0.0.1:7201 alpha)" = 'Some("two")'
+
+kill "$PID1"
+wait "$PID1" 2>/dev/null || true
+"$BIN" put --node http://127.0.0.1:7203 gamma leaderless | tee "$LOG_DIR/put-leaderless.out"
+"$BIN" get --node http://127.0.0.1:7202 gamma | tee "$LOG_DIR/get-leaderless.out"
+grep -q '"leaderless"' "$LOG_DIR/get-leaderless.out"
+
+RUST_LOG=warn "$BIN" serve --id 1 --bind 127.0.0.1:7201 --leader 1 --cluster-token "$CLUSTER_TOKEN" --client-token "$CLIENT_TOKEN" --data-dir "$DATA_DIR/node1" "${PEERS[@]}" >"$LOG_DIR/node1-second-restart.log" 2>&1 &
+PID1="$!"
+PIDS="$PID1 $PID2 $PID3"
+for _ in $(seq 1 100); do
+  if curl -fs "http://127.0.0.1:7201/health" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.05
+done
 
 kill "$PID2"
 wait "$PID2" 2>/dev/null || true

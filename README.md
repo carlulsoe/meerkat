@@ -19,6 +19,9 @@ The implemented core follows the concrete QuePaxa shape from the paper:
 - proposers drive four logical phases per round, starting at step `4`.
 - a designated leader can decide on the phase-0 fast path when all quorum replies first saw the leader's maximum-priority proposal.
 - otherwise the proposer spreads and gathers the best observed proposal and decides in phase 2 when its working proposal equals the best prior-step aggregate.
+- the HTTP node fans recorder RPCs out concurrently and accepts the first valid quorum, so configured peer order does not put a slow earlier peer on the critical path.
+- client writes are wrapped in replicated request IDs; retrying or hedging the same request ID returns the original state-machine result without reapplying side effects.
+- clients can pass multiple `--node` values to hedge a write through several replicas. This is intentionally paired with request IDs so duplicate proposals are safe.
 
 ## Run A Local Cluster
 
@@ -51,6 +54,9 @@ Use the client:
 ```bash
 target/debug/meerkat-node health --node http://127.0.0.1:7201
 target/debug/meerkat-node put --node http://127.0.0.1:7201 alpha one
+target/debug/meerkat-node put --node http://127.0.0.1:7201 --node http://127.0.0.1:7202 beta two
+target/debug/meerkat-node --request-id client-a:42 cas --node http://127.0.0.1:7203 alpha --expected one three
+target/debug/meerkat-node batch-put --node http://127.0.0.1:7201 gamma=three delta=four
 target/debug/meerkat-node get --node http://127.0.0.1:7202 alpha
 target/debug/meerkat-node cas --node http://127.0.0.1:7203 alpha --expected one two
 target/debug/meerkat-node lease-acquire --node http://127.0.0.1:7202 writer node-a 1
@@ -58,12 +64,14 @@ target/debug/meerkat-node stale-get --node http://127.0.0.1:7201 alpha
 ```
 
 `--cluster-token` authenticates peer-only recorder and apply RPCs. `--client-token` authenticates client commands and stale reads. Keep them distinct.
+Peer URLs must use HTTPS unless they are loopback HTTP URLs for local development.
+Token comparison is constant-time, but the token scheme is still a development mechanism rather than full production identity.
 
 With `--data-dir`, each node writes JSONL command and recorder logs and replays them on restart.
 
 ## Next Work
 
 - Add randomized/property-test generation on top of `quepaxa-sim`.
-- Add batching and snapshots/compaction for long-running nodes.
+- Add snapshots/compaction for long-running nodes.
 - Add membership reconfiguration.
-- Add production transport hardening and observability.
+- Add production identity, TLS provisioning, transport hardening, and observability.

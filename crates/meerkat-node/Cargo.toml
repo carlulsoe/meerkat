@@ -8,6 +8,7 @@ license.workspace = true
 anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
 meerkat-kv = { path = "../meerkat-kv" }
 percent-encoding = "2"
 quepaxa-core = { path = "../quepaxa-core" }

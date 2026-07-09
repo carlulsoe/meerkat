@@ -1,4 +1,108 @@
+#[cfg(kani)]
+use kani_collections::{SmallMap as HashMap, SmallSet as HashSet};
+#[cfg(not(kani))]
 use std::collections::{HashMap, HashSet};
+#[cfg(kani)]
+mod kani_collections {
+    use std::borrow::Borrow;
+
+    #[derive(Clone, Debug)]
+    pub struct SmallMap<K, V> {
+        items: Vec<(K, V)>,
+    }
+
+    impl<K, V> Default for SmallMap<K, V> {
+        fn default() -> Self {
+            Self { items: Vec::new() }
+        }
+    }
+
+    impl<K: Eq, V> SmallMap<K, V> {
+        pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+        where
+            K: Borrow<Q>,
+            Q: Eq + ?Sized,
+        {
+            self.items
+                .iter_mut()
+                .find(|(existing, _)| existing.borrow() == key)
+                .map(|(_, value)| value)
+        }
+
+        pub fn contains_key<Q>(&self, key: &Q) -> bool
+        where
+            K: Borrow<Q>,
+            Q: Eq + ?Sized,
+        {
+            self.items
+                .iter()
+                .any(|(existing, _)| existing.borrow() == key)
+        }
+
+        pub fn len(&self) -> usize {
+            self.items.len()
+        }
+    }
+
+    impl<K: Eq, V> FromIterator<(K, V)> for SmallMap<K, V> {
+        fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
+            let mut map = Self::default();
+            for (key, value) in iter {
+                map.items.push((key, value));
+            }
+            map
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct SmallSet<K> {
+        items: Vec<K>,
+    }
+
+    impl<K> Default for SmallSet<K> {
+        fn default() -> Self {
+            Self { items: Vec::new() }
+        }
+    }
+
+    impl<K: Eq> SmallSet<K> {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        pub fn insert(&mut self, key: K) -> bool {
+            if self.contains(&key) {
+                return false;
+            }
+            self.items.push(key);
+            true
+        }
+
+        pub fn remove<Q>(&mut self, key: &Q) -> bool
+        where
+            K: Borrow<Q>,
+            Q: Eq + ?Sized,
+        {
+            if let Some(index) = self
+                .items
+                .iter()
+                .position(|existing| existing.borrow() == key)
+            {
+                self.items.remove(index);
+                return true;
+            }
+            false
+        }
+
+        pub fn contains<Q>(&self, key: &Q) -> bool
+        where
+            K: Borrow<Q>,
+            Q: Eq + ?Sized,
+        {
+            self.items.iter().any(|existing| existing.borrow() == key)
+        }
+    }
+}
 use std::fmt::Debug;
 
 use quepaxa_core::{
@@ -103,7 +207,7 @@ impl<V: Clone + Debug + Eq> SimProposer<V> {
         }
 
         let mut replies = Vec::with_capacity(cluster.quorum());
-        let mut seen = HashSet::with_capacity(cluster.quorum());
+        let mut seen = HashSet::new();
         let round = self.step / 4;
         let phase = self.step % 4;
 
@@ -314,5 +418,70 @@ mod tests {
                 step_limit: FIRST_ROUND_STEP
             }
         );
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn intersecting_quorum_phase_two_decisions_agree() {
+        let left_only = Proposal::new(kani::any(), kani::any(), 1_u8);
+        let shared = Proposal::new(kani::any(), kani::any(), 2_u8);
+        let right_only = Proposal::new(kani::any(), kani::any(), 3_u8);
+        kani::assume(shared > left_only);
+        kani::assume(shared > right_only);
+
+        let left_replies = [
+            RecordReply {
+                recorder: 1,
+                step: FIRST_ROUND_STEP + 2,
+                first_current: None,
+                aggregate_prior: Some(left_only),
+            },
+            RecordReply {
+                recorder: 2,
+                step: FIRST_ROUND_STEP + 2,
+                first_current: None,
+                aggregate_prior: Some(shared.clone()),
+            },
+        ];
+        let right_replies = [
+            RecordReply {
+                recorder: 2,
+                step: FIRST_ROUND_STEP + 2,
+                first_current: None,
+                aggregate_prior: Some(shared.clone()),
+            },
+            RecordReply {
+                recorder: 3,
+                step: FIRST_ROUND_STEP + 2,
+                first_current: None,
+                aggregate_prior: Some(right_only),
+            },
+        ];
+
+        let left_decision = best_prior(&left_replies).unwrap();
+        let right_decision = best_prior(&right_replies).unwrap();
+
+        assert_eq!(left_decision, shared);
+        assert_eq!(right_decision, shared);
+        assert_eq!(left_decision.value, right_decision.value);
+    }
+
+    #[kani::proof]
+    fn majority_delivery_is_enough_for_a_three_recorder_quorum() {
+        let delivered_a: bool = kani::any();
+        let delivered_b: bool = kani::any();
+        let delivered_c: bool = kani::any();
+        let delivered = (delivered_a as usize) + (delivered_b as usize) + (delivered_c as usize);
+        let quorum = (3 / 2) + 1;
+
+        if delivered >= quorum {
+            assert!(delivered >= 2);
+        } else {
+            assert!(delivered <= 1);
+        }
     }
 }

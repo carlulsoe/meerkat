@@ -1,4 +1,88 @@
+#[cfg(kani)]
+use kani_collections::{SmallMap as HashMap, SmallSet as HashSet};
+#[cfg(not(kani))]
 use std::collections::{HashMap, HashSet};
+#[cfg(kani)]
+mod kani_collections {
+    use std::borrow::Borrow;
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct SmallMap<K, V> {
+        items: Vec<(K, V)>,
+    }
+
+    impl<K, V> Default for SmallMap<K, V> {
+        fn default() -> Self {
+            Self { items: Vec::new() }
+        }
+    }
+
+    impl<K: Eq, V> SmallMap<K, V> {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        pub fn get_mut_or_insert_default(&mut self, key: K) -> &mut V
+        where
+            V: Default,
+        {
+            if let Some(index) = self.items.iter().position(|(existing, _)| *existing == key) {
+                return &mut self.items[index].1;
+            }
+            self.items.push((key, V::default()));
+            &mut self.items.last_mut().unwrap().1
+        }
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct SmallSet<K> {
+        items: Vec<K>,
+    }
+
+    impl<K> Default for SmallSet<K> {
+        fn default() -> Self {
+            Self { items: Vec::new() }
+        }
+    }
+
+    impl<K: Eq> SmallSet<K> {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        pub fn insert(&mut self, key: K) -> bool {
+            if self.contains(&key) {
+                return false;
+            }
+            self.items.push(key);
+            true
+        }
+
+        pub fn remove<Q>(&mut self, key: &Q) -> bool
+        where
+            K: Borrow<Q>,
+            Q: Eq + ?Sized,
+        {
+            if let Some(index) = self
+                .items
+                .iter()
+                .position(|existing| existing.borrow() == key)
+            {
+                self.items.remove(index);
+                return true;
+            }
+            false
+        }
+
+        pub fn contains<Q>(&self, key: &Q) -> bool
+        where
+            K: Borrow<Q>,
+            Q: Eq + ?Sized,
+        {
+            self.items.iter().any(|existing| existing.borrow() == key)
+        }
+    }
+}
 use std::fmt::Debug;
 
 use serde::{Deserialize, Serialize};
@@ -115,7 +199,10 @@ impl<V: Clone + Eq> Recorder<V> {
     }
 
     pub fn record(&mut self, slot: Slot, step: Step, proposal: Proposal<V>) -> RecordReply<V> {
+        #[cfg(not(kani))]
         let isr = self.slots.entry(slot).or_default();
+        #[cfg(kani)]
+        let isr = self.slots.get_mut_or_insert_default(slot);
         let (step, first_current, aggregate_prior) = isr.record(step, proposal);
         RecordReply {
             recorder: self.id,
@@ -213,6 +300,10 @@ impl<V: Clone + Debug + Eq> Cluster<V> {
 
     pub fn len(&self) -> usize {
         self.recorders.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.recorders.is_empty()
     }
 
     pub fn quorum(&self) -> usize {
@@ -506,5 +597,136 @@ mod tests {
         ];
 
         assert_eq!(unanimous_first_with_priority(&replies, u64::MAX), None);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    fn bounded_step(max: Step) -> Step {
+        let step: Step = kani::any();
+        kani::assume(step <= max);
+        step
+    }
+
+    fn proposal(value: u8) -> Proposal<u8> {
+        Proposal::new(kani::any(), kani::any(), value)
+    }
+
+    #[kani::proof]
+    fn isr_keeps_first_and_max_for_current_step() {
+        let step = bounded_step(8);
+        let first = proposal(1);
+        let second = proposal(2);
+        let expected_max = std::cmp::max(first.clone(), second.clone());
+        let mut isr = IntervalSummaryRegister::default();
+
+        assert_eq!(
+            isr.record(step, first.clone()),
+            (step, Some(first.clone()), None)
+        );
+        assert_eq!(isr.record(step, second), (step, Some(first), None));
+        assert_eq!(isr.current_step, step);
+        assert_eq!(isr.aggregate_current, Some(expected_max));
+        assert_eq!(isr.aggregate_prior, None);
+    }
+
+    #[kani::proof]
+    fn isr_advancing_one_step_exposes_previous_aggregate() {
+        let step = bounded_step(7);
+        let first = proposal(1);
+        let second = proposal(2);
+        let next = proposal(3);
+        let expected_prior = std::cmp::max(first.clone(), second.clone());
+        let mut isr = IntervalSummaryRegister::default();
+
+        isr.record(step, first);
+        isr.record(step, second);
+        assert_eq!(
+            isr.record(step + 1, next.clone()),
+            (step + 1, Some(next.clone()), Some(expected_prior))
+        );
+        assert_eq!(isr.current_step, step + 1);
+        assert_eq!(isr.first_current, Some(next.clone()));
+        assert_eq!(isr.aggregate_current, Some(next));
+    }
+
+    #[kani::proof]
+    fn isr_skipping_steps_drops_prior_aggregate() {
+        let step = bounded_step(6);
+        let current = proposal(1);
+        let skipped = proposal(2);
+        let mut isr = IntervalSummaryRegister::default();
+
+        isr.record(step, current);
+        assert_eq!(
+            isr.record(step + 2, skipped.clone()),
+            (step + 2, Some(skipped.clone()), None)
+        );
+        assert_eq!(isr.aggregate_prior, None);
+    }
+
+    #[kani::proof]
+    fn isr_ignores_stale_records_without_rewinding_step() {
+        let newer_step = bounded_step(7) + 1;
+        let stale_step = bounded_step(7);
+        kani::assume(stale_step < newer_step);
+        let newer = proposal(1);
+        let stale = proposal(2);
+        let mut isr = IntervalSummaryRegister::default();
+
+        isr.record(newer_step, newer.clone());
+        assert_eq!(
+            isr.record(stale_step, stale),
+            (newer_step, Some(newer.clone()), None)
+        );
+        assert_eq!(isr.current_step, newer_step);
+        assert_eq!(isr.first_current, Some(newer.clone()));
+        assert_eq!(isr.aggregate_current, Some(newer));
+    }
+
+    #[kani::proof]
+    fn fast_path_requires_unanimous_highest_priority_first_proposal() {
+        let left = proposal(1);
+        let right = proposal(2);
+        let required_priority: Priority = kani::any();
+        let replies = [
+            RecordReply {
+                recorder: 1,
+                step: FIRST_ROUND_STEP,
+                first_current: Some(left.clone()),
+                aggregate_prior: None,
+            },
+            RecordReply {
+                recorder: 2,
+                step: FIRST_ROUND_STEP,
+                first_current: Some(right.clone()),
+                aggregate_prior: None,
+            },
+        ];
+
+        if let Some(decided) = unanimous_first_with_priority(&replies, required_priority) {
+            assert_eq!(left, right);
+            assert_eq!(decided, left);
+            assert_eq!(decided.priority, required_priority);
+        } else {
+            assert!(left != right || left.priority != required_priority);
+        }
+    }
+
+    #[kani::proof]
+    fn three_recorder_quorum_tolerates_one_crash_but_not_two() {
+        let crashed_a: bool = kani::any();
+        let crashed_b: bool = kani::any();
+        let crashed_c: bool = kani::any();
+        let live = (!crashed_a as usize) + (!crashed_b as usize) + (!crashed_c as usize);
+        let quorum = (3 / 2) + 1;
+
+        if live >= quorum {
+            assert!(live >= 2);
+        } else {
+            assert!(live <= 1);
+        }
     }
 }

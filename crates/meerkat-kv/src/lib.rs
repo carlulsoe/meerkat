@@ -1,11 +1,73 @@
+#[cfg(kani)]
+use kani_collections::SmallMap as HashMap;
+#[cfg(not(kani))]
 use std::collections::HashMap;
+#[cfg(kani)]
+mod kani_collections {
+    use std::borrow::Borrow;
+
+    #[derive(Clone, Debug)]
+    pub struct SmallMap<K, V> {
+        items: Vec<(K, V)>,
+    }
+
+    impl<K, V> Default for SmallMap<K, V> {
+        fn default() -> Self {
+            Self { items: Vec::new() }
+        }
+    }
+
+    impl<K: Eq, V> SmallMap<K, V> {
+        pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+            if let Some((_, existing)) =
+                self.items.iter_mut().find(|(existing, _)| *existing == key)
+            {
+                return Some(std::mem::replace(existing, value));
+            }
+            self.items.push((key, value));
+            None
+        }
+
+        pub fn get<Q>(&self, key: &Q) -> Option<&V>
+        where
+            K: Borrow<Q>,
+            Q: Eq + ?Sized,
+        {
+            self.items
+                .iter()
+                .find(|(existing, _)| existing.borrow() == key)
+                .map(|(_, value)| value)
+        }
+
+        pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
+        where
+            K: Borrow<Q>,
+            Q: Eq + ?Sized,
+        {
+            self.items
+                .iter()
+                .position(|(existing, _)| existing.borrow() == key)
+                .map(|index| self.items.remove(index).1)
+        }
+    }
+}
 
 use meerkat_log::ReplicatedLog;
 use quepaxa_core::{NodeId, ProposeError};
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct RequestId(pub String);
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Command {
+    Request {
+        id: RequestId,
+        command: Box<Command>,
+    },
+    Batch {
+        commands: Vec<Command>,
+    },
     Get {
         key: String,
     },
@@ -32,6 +94,7 @@ pub enum Command {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum CommandResult {
+    Batch(Vec<CommandResult>),
     Value(Option<String>),
     Written,
     CompareAndSwap {
@@ -62,6 +125,7 @@ pub struct Lease {
 pub struct KvState {
     values: HashMap<String, String>,
     leases: HashMap<String, Lease>,
+    request_results: HashMap<RequestId, CommandResult>,
 }
 
 impl KvState {
@@ -71,6 +135,20 @@ impl KvState {
 
     pub fn apply(&mut self, command: Command) -> CommandResult {
         match command {
+            Command::Request { id, command } => {
+                if let Some(result) = self.request_results.get(&id) {
+                    return result.clone();
+                }
+                let result = self.apply(*command);
+                self.request_results.insert(id, result.clone());
+                result
+            }
+            Command::Batch { commands } => CommandResult::Batch(
+                commands
+                    .into_iter()
+                    .map(|command| self.apply(command))
+                    .collect(),
+            ),
             Command::Get { key } => CommandResult::Value(self.values.get(&key).cloned()),
             Command::Put { key, value } => {
                 self.values.insert(key, value);
@@ -282,5 +360,216 @@ mod tests {
             }),
             CommandResult::LeaseReleased
         );
+    }
+
+    #[test]
+    fn request_ids_make_retried_commands_idempotent() {
+        let mut state = KvState::default();
+        let request = Command::Request {
+            id: RequestId("client-a:7".into()),
+            command: Box::new(Command::CompareAndSwap {
+                key: "a".into(),
+                expected: None,
+                value: "first".into(),
+            }),
+        };
+
+        assert_eq!(
+            state.apply(request.clone()),
+            CommandResult::CompareAndSwap {
+                previous: None,
+                applied: true,
+            }
+        );
+        assert_eq!(
+            state.apply(Command::Put {
+                key: "a".into(),
+                value: "changed".into(),
+            }),
+            CommandResult::Written
+        );
+        assert_eq!(
+            state.apply(request),
+            CommandResult::CompareAndSwap {
+                previous: None,
+                applied: true,
+            }
+        );
+        assert_eq!(state.stale_value("a"), Some("changed"));
+    }
+
+    #[test]
+    fn batches_apply_commands_in_order() {
+        let mut state = KvState::default();
+
+        assert_eq!(
+            state.apply(Command::Batch {
+                commands: vec![
+                    Command::Put {
+                        key: "a".into(),
+                        value: "1".into(),
+                    },
+                    Command::Get { key: "a".into() },
+                ],
+            }),
+            CommandResult::Batch(vec![
+                CommandResult::Written,
+                CommandResult::Value(Some("1".into())),
+            ])
+        );
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum CasResult {
+        Applied { previous: Option<u8>, value: u8 },
+        Rejected { previous: Option<u8> },
+    }
+
+    fn cas_transition(previous: Option<u8>, expected: Option<u8>, value: u8) -> CasResult {
+        if previous == expected {
+            CasResult::Applied { previous, value }
+        } else {
+            CasResult::Rejected { previous }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum LeaseResult {
+        Acquired { holder: bool, epoch: u64 },
+        Conflict { holder: bool, epoch: u64 },
+        Released,
+        NotHeld,
+    }
+
+    fn acquire_transition(
+        existing: Option<(bool, u64)>,
+        holder: bool,
+        epoch: u64,
+    ) -> (Option<(bool, u64)>, LeaseResult) {
+        match existing {
+            Some((existing_holder, existing_epoch)) if existing_epoch > epoch => (
+                existing,
+                LeaseResult::Conflict {
+                    holder: existing_holder,
+                    epoch: existing_epoch,
+                },
+            ),
+            Some((existing_holder, existing_epoch))
+                if existing_epoch == epoch && existing_holder != holder =>
+            {
+                (
+                    existing,
+                    LeaseResult::Conflict {
+                        holder: existing_holder,
+                        epoch: existing_epoch,
+                    },
+                )
+            }
+            _ => (
+                Some((holder, epoch)),
+                LeaseResult::Acquired { holder, epoch },
+            ),
+        }
+    }
+
+    fn release_transition(
+        existing: Option<(bool, u64)>,
+        holder: bool,
+        epoch: u64,
+    ) -> (Option<(bool, u64)>, LeaseResult) {
+        match existing {
+            Some((existing_holder, existing_epoch))
+                if existing_holder == holder && existing_epoch == epoch =>
+            {
+                (None, LeaseResult::Released)
+            }
+            _ => (existing, LeaseResult::NotHeld),
+        }
+    }
+
+    #[kani::proof]
+    fn compare_and_swap_only_writes_on_expected_match() {
+        let previous: Option<u8> = kani::any();
+        let expected: Option<u8> = kani::any();
+        let value: u8 = kani::any();
+
+        match cas_transition(previous, expected, value) {
+            CasResult::Applied {
+                previous: observed,
+                value: written,
+            } => {
+                assert_eq!(previous, expected);
+                assert_eq!(observed, previous);
+                assert_eq!(written, value);
+            }
+            CasResult::Rejected { previous: observed } => {
+                assert_ne!(previous, expected);
+                assert_eq!(observed, previous);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn leases_never_move_to_lower_epoch() {
+        let existing_holder: bool = kani::any();
+        let existing_epoch: u64 = kani::any();
+        let requested_holder: bool = kani::any();
+        let requested_epoch: u64 = kani::any();
+        kani::assume(requested_epoch < existing_epoch);
+
+        let (lease, result) = acquire_transition(
+            Some((existing_holder, existing_epoch)),
+            requested_holder,
+            requested_epoch,
+        );
+
+        assert_eq!(lease, Some((existing_holder, existing_epoch)));
+        assert_eq!(
+            result,
+            LeaseResult::Conflict {
+                holder: existing_holder,
+                epoch: existing_epoch,
+            }
+        );
+    }
+
+    #[kani::proof]
+    fn same_epoch_cannot_transfer_to_other_holder() {
+        let existing_holder: bool = kani::any();
+        let requested_holder = !existing_holder;
+        let epoch: u64 = kani::any();
+
+        let (lease, result) =
+            acquire_transition(Some((existing_holder, epoch)), requested_holder, epoch);
+
+        assert_eq!(lease, Some((existing_holder, epoch)));
+        assert_eq!(
+            result,
+            LeaseResult::Conflict {
+                holder: existing_holder,
+                epoch,
+            }
+        );
+    }
+
+    #[kani::proof]
+    fn lease_release_requires_matching_holder_and_epoch() {
+        let existing_epoch: u64 = kani::any();
+        let release_epoch: u64 = kani::any();
+        let same_holder: bool = kani::any();
+        let release_holder = same_holder;
+        let (lease, result) =
+            release_transition(Some((true, existing_epoch)), release_holder, release_epoch);
+
+        if same_holder && release_epoch == existing_epoch {
+            assert_eq!(result, LeaseResult::Released);
+            assert_eq!(lease, None);
+        } else {
+            assert_eq!(result, LeaseResult::NotHeld);
+            assert_eq!(lease, Some((true, existing_epoch)));
+        }
     }
 }

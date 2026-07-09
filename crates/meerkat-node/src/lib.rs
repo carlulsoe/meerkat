@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
+use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::{Path as FsPath, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +14,8 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use meerkat_kv::{Command, CommandResult, KvState};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use meerkat_kv::{Command, CommandResult, KvState, RequestId};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use quepaxa_core::{
     NodeId, Priority, Proposal, RecordReply, Recorder, Slot, Step, FIRST_ROUND_STEP,
@@ -72,6 +75,7 @@ pub struct RecordRequest {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ClientCommand {
+    pub request_id: RequestId,
     pub command: Command,
 }
 
@@ -109,6 +113,7 @@ impl AppState {
             if !peer_ids.insert(peer.id) {
                 bail!("duplicate peer id {}", peer.id);
             }
+            validate_peer_url(&peer.url)?;
         }
 
         if config.cluster_token == config.client_token {
@@ -174,9 +179,17 @@ impl AppState {
         state.apply_decision(request.slot, request.command)
     }
 
-    async fn propose_client_command(&self, command: Command) -> Result<ClientResponse> {
+    async fn propose_client_command(
+        &self,
+        request_id: RequestId,
+        command: Command,
+    ) -> Result<ClientResponse> {
         let _command_guard = self.client_command_lock.lock().await;
         let mut attempts = 0;
+        let command = Command::Request {
+            id: request_id,
+            command: Box::new(command),
+        };
 
         loop {
             attempts += 1;
@@ -280,8 +293,13 @@ impl AppState {
     ) -> Result<Vec<RecordReply<Command>>> {
         let mut replies = Vec::with_capacity(self.quorum());
         let mut seen_recorders = HashSet::with_capacity(self.quorum());
+        let quorum = self.quorum();
         let round = step / 4;
         let phase = step % 4;
+        type RecordFuture =
+            Pin<Box<dyn Future<Output = Result<(NodeId, RecordReply<Command>)>> + Send>>;
+        let mut pending = FuturesUnordered::<RecordFuture>::new();
+        let mut errors = Vec::new();
 
         for peer in &self.config.peers {
             let mut peer_proposal = proposal.clone();
@@ -296,45 +314,74 @@ impl AppState {
                 proposal: peer_proposal,
             };
 
-            let reply = if peer.id == self.config.id {
-                match self.record_local(request).await {
-                    Ok(reply) => reply,
-                    Err(_) => continue,
-                }
+            if peer.id == self.config.id {
+                let state = self.clone();
+                let peer_id = peer.id;
+                pending.push(Box::pin(async move {
+                    state
+                        .record_local(request)
+                        .await
+                        .map(|reply| (peer_id, reply))
+                        .with_context(|| format!("record peer {peer_id} locally"))
+                }));
             } else {
-                match self
-                    .client
-                    .post(format!("{}/record", peer.url))
-                    .header("x-meerkat-cluster-token", &self.config.cluster_token)
-                    .json(&request)
-                    .send()
-                    .await
-                {
-                    Ok(response) => match response.error_for_status() {
-                        Ok(response) => match response.json::<RecordReply<Command>>().await {
-                            Ok(reply) => reply,
-                            Err(_) => continue,
-                        },
-                        Err(_) => continue,
-                    },
-                    Err(_) => continue,
+                let client = self.client.clone();
+                let token = self.config.cluster_token.clone();
+                let url = peer.url.clone();
+                let peer_id = peer.id;
+                pending.push(Box::pin(async move {
+                    let response = client
+                        .post(format!("{url}/record"))
+                        .header("x-meerkat-cluster-token", token)
+                        .json(&request)
+                        .send()
+                        .await
+                        .with_context(|| format!("record peer {peer_id} send"))?;
+                    if !response.status().is_success() {
+                        let status = response.status();
+                        let body = response.text().await.unwrap_or_default();
+                        bail!("record peer {peer_id} status {status}: {body}");
+                    }
+                    response
+                        .json::<RecordReply<Command>>()
+                        .await
+                        .map(|reply| (peer_id, reply))
+                        .with_context(|| format!("record peer {peer_id} decode"))
+                }));
+            }
+        }
+
+        while let Some(result) = pending.next().await {
+            let (peer_id, reply) = match result {
+                Ok(reply) => reply,
+                Err(error) => {
+                    errors.push(error.to_string());
+                    continue;
                 }
             };
-
-            if reply.recorder != peer.id || !seen_recorders.insert(reply.recorder) {
+            if reply.recorder != peer_id {
+                errors.push(format!(
+                    "record peer {peer_id} returned recorder {}",
+                    reply.recorder
+                ));
+                continue;
+            }
+            if !seen_recorders.insert(reply.recorder) {
+                errors.push(format!("record peer {peer_id} returned duplicate recorder"));
                 continue;
             }
 
             replies.push(reply);
-            if replies.len() == self.quorum() {
+            if replies.len() == quorum {
                 return Ok(replies);
             }
         }
 
         bail!(
-            "not enough live recorders: got {}, need {}",
+            "not enough live recorders: got {}, need {}; {}",
             replies.len(),
-            self.quorum()
+            quorum,
+            errors.join("; ")
         );
     }
 
@@ -553,6 +600,20 @@ pub fn parse_peer(raw: &str) -> Result<Peer> {
     })
 }
 
+fn validate_peer_url(raw: &str) -> Result<()> {
+    let url = reqwest::Url::parse(raw).with_context(|| format!("parse peer URL {raw}"))?;
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback_host(url.host_str()) => Ok(()),
+        "http" => bail!("peer URL {raw} uses cleartext HTTP outside loopback"),
+        scheme => bail!("peer URL {raw} uses unsupported scheme {scheme}"),
+    }
+}
+
+fn is_loopback_host(host: Option<&str>) -> bool {
+    matches!(host, Some("localhost" | "127.0.0.1" | "::1" | "[::1]"))
+}
+
 pub async fn serve(config: NodeConfig, bind: SocketAddr) -> Result<()> {
     let state = AppState::new(config)?;
     let listener = tokio::net::TcpListener::bind(bind)
@@ -564,20 +625,62 @@ pub async fn serve(config: NodeConfig, bind: SocketAddr) -> Result<()> {
         .context("serve node")
 }
 
-pub async fn submit(node: &str, token: &str, command: Command) -> Result<ClientResponse> {
+pub async fn submit(
+    node: &str,
+    token: &str,
+    request_id: RequestId,
+    command: Command,
+) -> Result<ClientResponse> {
     let client = Client::new();
-    Ok(client
+    let response = client
         .post(format!("{}/command", node.trim_end_matches('/')))
         .header("x-meerkat-client-token", token)
-        .json(&ClientCommand { command })
+        .json(&ClientCommand {
+            request_id,
+            command,
+        })
         .send()
         .await
-        .context("submit command")?
-        .error_for_status()
-        .context("command status")?
+        .context("submit command")?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        bail!("command status {status}: {body}");
+    }
+    response
         .json::<ClientResponse>()
         .await
-        .context("decode command response")?)
+        .context("decode command response")
+}
+
+pub async fn submit_to_any(
+    nodes: &[String],
+    token: &str,
+    request_id: RequestId,
+    command: Command,
+) -> Result<ClientResponse> {
+    if nodes.is_empty() {
+        bail!("at least one node URL is required");
+    }
+
+    let mut pending = FuturesUnordered::new();
+    for node in nodes {
+        let node = node.clone();
+        let token = token.to_string();
+        let request_id = request_id.clone();
+        let command = command.clone();
+        pending.push(async move { submit(&node, &token, request_id, command).await });
+    }
+
+    let mut last_error = None;
+    while let Some(result) = pending.next().await {
+        match result {
+            Ok(response) => return Ok(response),
+            Err(error) => last_error = Some(error),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| anyhow!("no submit attempts completed")))
 }
 
 pub async fn read_stale(node: &str, token: &str, key: &str) -> Result<Option<String>> {
@@ -599,7 +702,7 @@ pub async fn read_stale(node: &str, token: &str, key: &str) -> Result<Option<Str
 
 pub async fn fetch_health(node: &str) -> Result<Health> {
     let client = Client::new();
-    Ok(client
+    client
         .get(format!("{}/health", node.trim_end_matches('/')))
         .send()
         .await
@@ -608,7 +711,7 @@ pub async fn fetch_health(node: &str) -> Result<Health> {
         .context("health status")?
         .json::<Health>()
         .await
-        .context("decode health")?)
+        .context("decode health")
 }
 
 async fn health(State(state): State<AppState>) -> Json<Health> {
@@ -635,7 +738,11 @@ async fn command(
     Json(request): Json<ClientCommand>,
 ) -> Result<Json<ClientResponse>, AppError> {
     ensure_client_token(&state, &headers)?;
-    Ok(Json(state.propose_client_command(request.command).await?))
+    Ok(Json(
+        state
+            .propose_client_command(request.request_id, request.command)
+            .await?,
+    ))
 }
 
 async fn apply(
@@ -743,11 +850,21 @@ fn ensure_client_token(state: &AppState, headers: &HeaderMap) -> Result<()> {
 fn ensure_token(headers: &HeaderMap, name: &'static str, expected: &str) -> Result<()> {
     let token = headers.get(name).and_then(|value| value.to_str().ok());
 
-    if token == Some(expected) {
+    if token.is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes())) {
         Ok(())
     } else {
         bail!("missing or invalid token")
     }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = left.len() ^ right.len();
+    for index in 0..left.len().max(right.len()) {
+        let left = left.get(index).copied().unwrap_or(0);
+        let right = right.get(index).copied().unwrap_or(0);
+        diff |= usize::from(left ^ right);
+    }
+    diff == 0
 }
 
 async fn shutdown_signal() {

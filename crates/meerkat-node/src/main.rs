@@ -1,10 +1,11 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use meerkat_kv::Command;
-use meerkat_node::{fetch_health, parse_peer, read_stale, serve, submit, NodeConfig};
+use meerkat_kv::{Command, RequestId};
+use meerkat_node::{fetch_health, parse_peer, read_stale, serve, submit_to_any, NodeConfig};
 
 #[derive(Debug, Parser)]
 #[command(name = "meerkat-node")]
@@ -12,6 +13,8 @@ use meerkat_node::{fetch_health, parse_peer, read_stale, serve, submit, NodeConf
 struct Cli {
     #[arg(long, env = "MEERKAT_CLIENT_TOKEN", global = true)]
     token: Option<String>,
+    #[arg(long, global = true)]
+    request_id: Option<String>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -35,34 +38,40 @@ enum Commands {
         peers: Vec<String>,
     },
     Put {
-        #[arg(long)]
-        node: String,
+        #[arg(long = "node", required = true)]
+        nodes: Vec<String>,
         key: String,
         value: String,
     },
+    BatchPut {
+        #[arg(long = "node", required = true)]
+        nodes: Vec<String>,
+        #[arg(required = true)]
+        pairs: Vec<String>,
+    },
     Get {
-        #[arg(long)]
-        node: String,
+        #[arg(long = "node", required = true)]
+        nodes: Vec<String>,
         key: String,
     },
     Cas {
-        #[arg(long)]
-        node: String,
+        #[arg(long = "node", required = true)]
+        nodes: Vec<String>,
         key: String,
         #[arg(long)]
         expected: Option<String>,
         value: String,
     },
     LeaseAcquire {
-        #[arg(long)]
-        node: String,
+        #[arg(long = "node", required = true)]
+        nodes: Vec<String>,
         name: String,
         holder: String,
         epoch: u64,
     },
     LeaseRelease {
-        #[arg(long)]
-        node: String,
+        #[arg(long = "node", required = true)]
+        nodes: Vec<String>,
         name: String,
         holder: String,
         epoch: u64,
@@ -88,6 +97,7 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let request_id = RequestId(cli.request_id.unwrap_or_else(generate_request_id));
 
     match cli.command {
         Commands::Serve {
@@ -116,22 +126,48 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        Commands::Put { node, key, value } => {
+        Commands::Put { nodes, key, value } => {
             print_response(
-                submit(
-                    &node,
+                submit_to_any(
+                    &nodes,
                     required_token(cli.token.as_deref())?,
+                    request_id,
                     Command::Put { key, value },
                 )
                 .await,
             );
             Ok(())
         }
-        Commands::Get { node, key } => {
+        Commands::BatchPut { nodes, pairs } => {
+            let commands = pairs
+                .into_iter()
+                .map(|pair| {
+                    let (key, value) = pair
+                        .split_once('=')
+                        .ok_or_else(|| anyhow::anyhow!("batch-put entries must be key=value"))?;
+                    Ok(Command::Put {
+                        key: key.to_string(),
+                        value: value.to_string(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
             print_response(
-                submit(
-                    &node,
+                submit_to_any(
+                    &nodes,
                     required_token(cli.token.as_deref())?,
+                    request_id,
+                    Command::Batch { commands },
+                )
+                .await,
+            );
+            Ok(())
+        }
+        Commands::Get { nodes, key } => {
+            print_response(
+                submit_to_any(
+                    &nodes,
+                    required_token(cli.token.as_deref())?,
+                    request_id,
                     Command::Get { key },
                 )
                 .await,
@@ -139,15 +175,16 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Cas {
-            node,
+            nodes,
             key,
             expected,
             value,
         } => {
             print_response(
-                submit(
-                    &node,
+                submit_to_any(
+                    &nodes,
                     required_token(cli.token.as_deref())?,
+                    request_id,
                     Command::CompareAndSwap {
                         key,
                         expected,
@@ -159,15 +196,16 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::LeaseAcquire {
-            node,
+            nodes,
             name,
             holder,
             epoch,
         } => {
             print_response(
-                submit(
-                    &node,
+                submit_to_any(
+                    &nodes,
                     required_token(cli.token.as_deref())?,
+                    request_id,
                     Command::AcquireLease {
                         name,
                         holder,
@@ -179,15 +217,16 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::LeaseRelease {
-            node,
+            nodes,
             name,
             holder,
             epoch,
         } => {
             print_response(
-                submit(
-                    &node,
+                submit_to_any(
+                    &nodes,
                     required_token(cli.token.as_deref())?,
+                    request_id,
                     Command::ReleaseLease {
                         name,
                         holder,
@@ -215,6 +254,14 @@ async fn main() -> Result<()> {
 fn required_token(token: Option<&str>) -> Result<&str> {
     token
         .ok_or_else(|| anyhow::anyhow!("client token required via --token or MEERKAT_CLIENT_TOKEN"))
+}
+
+fn generate_request_id() -> String {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    format!("{}:{timestamp}", std::process::id())
 }
 
 fn print_response<T: std::fmt::Debug>(response: Result<T>) {

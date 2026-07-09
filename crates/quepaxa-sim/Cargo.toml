@@ -4,6 +4,11 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 quepaxa-core = { path = "../quepaxa-core" }
 
+[dev-dependencies]
+kani-verifier = "0.67.0"
