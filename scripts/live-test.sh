@@ -80,6 +80,10 @@ grep -q '"cluster_generation":4' "$LOG_DIR/health-generation.out"
 grep -q 'current_generation: 6' "$LOG_DIR/cluster-reload.out"
 curl -fsS "http://127.0.0.1:7201/health" | tee "$LOG_DIR/health-reloaded-generation.out" >/dev/null
 grep -q '"cluster_generation":6' "$LOG_DIR/health-reloaded-generation.out"
+if curl -fsS -H "x-meerkat-cluster-token: $CLUSTER_TOKEN" "http://127.0.0.1:7201/decisions/0" >"$LOG_DIR/decisions-without-node-id.out"; then
+  echo "peer-only decisions RPC accepted a request without node identity" >&2
+  exit 1
+fi
 
 "$BIN" put --node http://127.0.0.1:7201 alpha one | tee "$LOG_DIR/put.out"
 "$BIN" get --node http://127.0.0.1:7202 alpha | tee "$LOG_DIR/get.out"

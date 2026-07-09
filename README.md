@@ -94,10 +94,10 @@ target/debug/meerkat-node txn --node http://127.0.0.1:7201 lease-put:writer:node
 target/debug/meerkat-node stale-get --node http://127.0.0.1:7201 alpha
 ```
 
-`--cluster-token` authenticates peer-only recorder, apply, local-command, and decision catch-up RPCs. `--client-token` authenticates client commands and stale reads. Keep them distinct.
+`--cluster-token` authenticates peer-only recorder, apply, local-command, and decision catch-up RPCs. Peer-only RPCs also carry `x-meerkat-node-id` and are accepted only when the claimed node ID is a configured remote peer. `--client-token` authenticates client commands and stale reads. Keep the cluster and client tokens distinct.
 `--cluster-config` points at the shared static membership manifest. The manifest leader is used unless `--leader` is supplied as an override. The older repeated `--peer id=url` form is still supported for development, but it cannot be mixed with `--cluster-config`.
 Peer URLs must use HTTPS unless they are loopback HTTP URLs for local development.
-Token comparison is constant-time, but the token scheme is still a development mechanism rather than full production identity.
+Token comparison is constant-time, and peer RPCs are bound to configured node IDs, but the token scheme is still a development mechanism rather than full production mTLS identity.
 
 Manage future starts from a manifest:
 

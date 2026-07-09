@@ -33,6 +33,7 @@ Status:
   - [x] P6c: Manifest membership generations exposed at runtime.
   - [x] P6d: Admin runtime manifest reload with generation guard.
 - [ ] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
+  - [x] P7a: Configured node identity binding for peer-only RPCs.
 - [ ] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
 - [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
 
@@ -416,6 +417,33 @@ Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Accepted finding: unrestricted runtime member-set replacement could create disjoint old/new quorums before joint reconfiguration exists. Fixed by rejecting member ID changes during reload and adding coverage.
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P7a: Peer RPC Node Identity Binding
+
+Scope:
+
+- Added `x-meerkat-node-id` to node-to-node recorder, local-command, apply, and decision catch-up requests.
+- Changed peer-only handlers to require both the shared cluster token and a configured remote node identity.
+- Rejected missing, malformed, unknown, and self-spoofed peer node IDs.
+- Kept admin reload on cluster-token authentication only because it is an operator action rather than a peer replication RPC.
+- Added focused identity verifier coverage and a live-test rejection check for token-only peer RPCs.
+- Documented that this is a node identity contract for later mTLS binding, not full production TLS yet.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Final result: `autoreview clean: no accepted/actionable findings reported`
 
 Commit:

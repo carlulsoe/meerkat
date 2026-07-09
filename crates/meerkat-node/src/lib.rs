@@ -359,9 +359,10 @@ impl AppState {
         for peer in config.peers.iter().filter(|peer| peer.id != config.id) {
             let client = self.client.clone();
             let token = config.cluster_token.clone();
+            let sender = config.id;
             let peer = peer.clone();
             pending.push(async move {
-                fetch_decisions_from_peer(&client, &peer.url, &token, from)
+                fetch_decisions_from_peer(&client, &peer.url, &token, sender, from)
                     .await
                     .map(|batch| (peer.id, batch))
             });
@@ -475,12 +476,13 @@ impl AppState {
             } else {
                 let client = self.client.clone();
                 let token = config.cluster_token.clone();
+                let sender = config.id;
                 pending.push(tokio::spawn(async move {
                     let result = async {
                         sleep_before_hedge(delay, &cancel_pending).await?;
                         let started = Instant::now();
                         submit_local_command_to_peer(
-                            &client, &peer.url, &token, request_id, command,
+                            &client, &peer.url, &token, sender, request_id, command,
                         )
                         .await
                         .map(|response| HedgeAttemptSuccess {
@@ -649,10 +651,12 @@ impl AppState {
                 let token = config.cluster_token.clone();
                 let url = peer.url.clone();
                 let peer_id = peer.id;
+                let sender = config.id;
                 pending.push(Box::pin(async move {
                     let response = client
                         .post(format!("{url}/record"))
                         .header("x-meerkat-cluster-token", token)
+                        .header("x-meerkat-node-id", sender.to_string())
                         .json(&request)
                         .send()
                         .await
@@ -715,6 +719,7 @@ impl AppState {
                 .client
                 .post(format!("{}/apply", peer.url))
                 .header("x-meerkat-cluster-token", &config.cluster_token)
+                .header("x-meerkat-node-id", config.id.to_string())
                 .json(&request)
                 .send()
                 .await
@@ -1443,12 +1448,14 @@ async fn submit_local_command_to_peer(
     client: &Client,
     node: &str,
     token: &str,
+    sender: NodeId,
     request_id: RequestId,
     command: Command,
 ) -> Result<ClientResponse> {
     let response = client
         .post(format!("{}/command/local", node.trim_end_matches('/')))
         .header("x-meerkat-cluster-token", token)
+        .header("x-meerkat-node-id", sender.to_string())
         .json(&ClientCommand {
             request_id,
             command,
@@ -1471,11 +1478,13 @@ async fn fetch_decisions_from_peer(
     client: &Client,
     node: &str,
     token: &str,
+    sender: NodeId,
     from: Slot,
 ) -> Result<DecisionBatch> {
     let response = client
         .get(format!("{}/decisions/{from}", node.trim_end_matches('/')))
         .header("x-meerkat-cluster-token", token)
+        .header("x-meerkat-node-id", sender.to_string())
         .send()
         .await
         .context("fetch decisions from peer")?;
@@ -1592,7 +1601,7 @@ async fn record(
     headers: HeaderMap,
     Json(request): Json<RecordRequest>,
 ) -> Result<Json<RecordReply<Command>>, AppError> {
-    ensure_cluster_token(&state, &headers)?;
+    ensure_cluster_peer(&state, &headers)?;
     Ok(Json(state.record_local(request).await?))
 }
 
@@ -1614,7 +1623,7 @@ async fn command_local(
     headers: HeaderMap,
     Json(request): Json<ClientCommand>,
 ) -> Result<Json<ClientResponse>, AppError> {
-    ensure_cluster_token(&state, &headers)?;
+    ensure_cluster_peer(&state, &headers)?;
     Ok(Json(
         state
             .propose_client_command(request.request_id, request.command)
@@ -1627,7 +1636,7 @@ async fn apply(
     headers: HeaderMap,
     Json(request): Json<ApplyRequest>,
 ) -> Result<Json<CommandResult>, AppError> {
-    ensure_cluster_token(&state, &headers)?;
+    ensure_cluster_peer(&state, &headers)?;
     Ok(Json(state.apply_local(request).await?))
 }
 
@@ -1636,7 +1645,7 @@ async fn decisions(
     headers: HeaderMap,
     Path(from): Path<Slot>,
 ) -> Result<Json<DecisionBatch>, AppError> {
-    ensure_cluster_token(&state, &headers)?;
+    ensure_cluster_peer(&state, &headers)?;
     Ok(Json(state.decisions_since(from).await))
 }
 
@@ -1773,6 +1782,25 @@ fn ensure_cluster_token(state: &AppState, headers: &HeaderMap) -> Result<()> {
     )
 }
 
+fn ensure_cluster_peer(state: &AppState, headers: &HeaderMap) -> Result<NodeId> {
+    ensure_cluster_token(state, headers)?;
+    let config = state.config();
+    let raw = headers
+        .get("x-meerkat-node-id")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| anyhow!("missing node identity"))?;
+    let node_id = raw
+        .parse::<NodeId>()
+        .with_context(|| format!("parse node identity {raw}"))?;
+    if node_id == config.id {
+        bail!("peer RPC cannot claim this node's own id {}", config.id);
+    }
+    if !config.peers.iter().any(|peer| peer.id == node_id) {
+        bail!("unknown peer node id {node_id}");
+    }
+    Ok(node_id)
+}
+
 fn ensure_client_token(state: &AppState, headers: &HeaderMap) -> Result<()> {
     let config = state.config();
     ensure_token(
@@ -1827,6 +1855,39 @@ mod tests {
         }
     }
 
+    fn two_peer_state() -> AppState {
+        AppState::new(NodeConfig {
+            id: 1,
+            leader: Some(1),
+            cluster_generation: 0,
+            hedge_delay: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            data_dir: None,
+            cluster_config_path: None,
+            peers: vec![
+                Peer {
+                    id: 1,
+                    url: "http://127.0.0.1:1".into(),
+                },
+                Peer {
+                    id: 2,
+                    url: "http://127.0.0.1:2".into(),
+                },
+            ],
+        })
+        .unwrap()
+    }
+
+    fn cluster_headers(node_id: Option<NodeId>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-meerkat-cluster-token", "cluster".parse().unwrap());
+        if let Some(node_id) = node_id {
+            headers.insert("x-meerkat-node-id", node_id.to_string().parse().unwrap());
+        }
+        headers
+    }
+
     #[test]
     fn rejects_duplicate_peer_ids() {
         let result = AppState::new(NodeConfig {
@@ -1851,6 +1912,23 @@ mod tests {
         });
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn cluster_peer_identity_accepts_configured_remote_peer() {
+        let state = two_peer_state();
+        let headers = cluster_headers(Some(2));
+
+        assert_eq!(ensure_cluster_peer(&state, &headers).unwrap(), 2);
+    }
+
+    #[test]
+    fn cluster_peer_identity_rejects_missing_unknown_and_self_ids() {
+        let state = two_peer_state();
+
+        assert!(ensure_cluster_peer(&state, &cluster_headers(None)).is_err());
+        assert!(ensure_cluster_peer(&state, &cluster_headers(Some(3))).is_err());
+        assert!(ensure_cluster_peer(&state, &cluster_headers(Some(1))).is_err());
     }
 
     #[test]
