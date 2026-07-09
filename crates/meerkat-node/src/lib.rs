@@ -230,6 +230,7 @@ pub struct ClusterStatusReport {
     pub quorum_reachable: bool,
     pub quorum_ready: bool,
     pub all_current_generation: bool,
+    pub operational: bool,
     pub members: Vec<ClusterMemberStatus>,
 }
 
@@ -2416,6 +2417,9 @@ fn summarize_cluster_status(
         .iter()
         .filter(|member| member.current_generation)
         .count();
+    let quorum_reachable = reachable_count >= quorum_size;
+    let quorum_ready = ready_count >= quorum_size;
+    let all_current_generation = current_generation_count == expected_peer_count;
     ClusterStatusReport {
         cluster_generation,
         expected_peer_count,
@@ -2423,9 +2427,10 @@ fn summarize_cluster_status(
         reachable_count,
         ready_count,
         current_generation_count,
-        quorum_reachable: reachable_count >= quorum_size,
-        quorum_ready: ready_count >= quorum_size,
-        all_current_generation: current_generation_count == expected_peer_count,
+        quorum_reachable,
+        quorum_ready,
+        all_current_generation,
+        operational: quorum_reachable && quorum_ready && all_current_generation,
         members,
     }
 }
@@ -3216,6 +3221,7 @@ mod tests {
         assert!(report.quorum_reachable);
         assert!(report.quorum_ready);
         assert!(report.all_current_generation);
+        assert!(report.operational);
     }
 
     #[test]
@@ -3236,6 +3242,7 @@ mod tests {
         assert!(report.quorum_reachable);
         assert!(!report.quorum_ready);
         assert!(!report.all_current_generation);
+        assert!(!report.operational);
     }
 
     fn cluster_member_status(

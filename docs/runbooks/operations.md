@@ -1,0 +1,49 @@
+# Meerkat Operations Runbook
+
+This runbook describes the operational path supported by the current implementation. It assumes a static cluster manifest, per-node data directories, separate client and cluster tokens, and per-node HMAC signing keys.
+
+## Startup
+
+1. Create or update the shared cluster manifest with `cluster-join`, `cluster-remove`, and `cluster-set-leader`.
+2. Start each node with `--cluster-config`, `--data-dir`, `--cluster-token`, `--client-token`, `--node-signing-key`, and one `--peer-signing-key id=key` entry for each remote node.
+3. Confirm each process serves `/health`, `/ready`, and `/metrics`.
+4. Run `meerkat-node cluster-doctor --cluster-config <path>` and require `"operational": true` before admitting client traffic.
+
+## Health Checks
+
+- Use `/health` for lightweight liveness and active generation reporting.
+- Use `/ready` for load-balancer readiness. It returns `503` when the node does not have a known leader, durable state is invalid, or runtime configuration is not ready.
+- Use `/metrics` for Prometheus-style scrape data covering peer count, quorum size, log cursors, snapshot progress, durability mode, and adaptive hedging observations.
+- Use `cluster-status` for a full manifest-wide JSON report without failing the shell command.
+- Use `cluster-doctor` in automation when a non-operational cluster must fail the deployment or recovery step.
+
+## Manifest Reloads
+
+1. Apply the manifest change with the manifest management commands.
+2. Run `cluster-show` and inspect the incremented generation.
+3. Run `cluster-reload --node <url> --cluster-token <token>` on each running node.
+4. Run `cluster-doctor --cluster-config <path>` and confirm every member reports the current generation.
+
+Runtime reloads intentionally reject member-set changes until joint reconfiguration and membership epochs are implemented. For now, use reloads for same-member generation updates such as leader changes and metadata corrections.
+
+## Signing Key Rotation
+
+1. Add the new verifier key beside the old key on every peer with repeated `--peer-signing-key id=key` entries.
+2. Restart or reload processes according to the deployment environment.
+3. Move the rotating node to the new `--node-signing-key`.
+4. Run `cluster-doctor`.
+5. Remove the retired verifier key after every peer has observed successful traffic from the new key.
+
+## Snapshots And Backups
+
+- Run `admin-snapshot --node <url> --cluster-token <token>` before maintenance that benefits from shorter replay.
+- Use `backup-data --id <id> --data-dir <dir> --backup-dir <dir>` only while the source node is stopped or quiesced.
+- Use `restore-data --id <id> --data-dir <dir> --backup-dir <dir>` to restore into an empty data directory. Add `--force` only after confirming the target files can be replaced.
+- Start the restored node and run `cluster-doctor` before returning it to service.
+
+## Failure Checks
+
+- If one node is down, writes can continue when a majority is reachable. Run `cluster-status` to see whether `quorum_reachable` and `quorum_ready` remain true.
+- If `all_current_generation` is false, complete or roll back the manifest reload before admitting traffic.
+- If `/ready` is false on a node, inspect its JSON response first, then inspect node logs around durable replay, cluster config, and peer authentication errors.
+- If durable replay reports corruption, do not delete files in place. Preserve the data directory, restore the last validated backup into a new directory, and compare log cursors before restart.

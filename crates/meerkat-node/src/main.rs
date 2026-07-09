@@ -191,6 +191,10 @@ enum Commands {
         #[arg(long)]
         cluster_config: PathBuf,
     },
+    ClusterDoctor {
+        #[arg(long)]
+        cluster_config: PathBuf,
+    },
     ClusterReload {
         #[arg(long)]
         node: String,
@@ -540,6 +544,20 @@ async fn main() -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&fetch_cluster_status(&manifest).await?)?
             );
+            Ok(())
+        }
+        Commands::ClusterDoctor { cluster_config } => {
+            let manifest = read_cluster_manifest(&cluster_config)?;
+            let status = fetch_cluster_status(&manifest).await?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            if !status.operational {
+                bail!(
+                    "cluster is not operational: quorum_reachable={}, quorum_ready={}, all_current_generation={}",
+                    status.quorum_reachable,
+                    status.quorum_ready,
+                    status.all_current_generation
+                );
+            }
             Ok(())
         }
         Commands::ClusterReload {

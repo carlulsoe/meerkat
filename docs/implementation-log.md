@@ -42,6 +42,7 @@ Status:
   - [x] P8b: Offline durable node backup and restore tooling.
   - [x] P8c: Authenticated online snapshot administration.
   - [x] P8d: Manifest-based cluster status checks.
+  - [x] P8e: Operational doctor command and runbook.
 - [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
 
 ## 2026-07-09 - P0: Production Target Ledger
@@ -641,6 +642,32 @@ Scope:
 - Added focused summary tests for ready quorum and stale-generation readiness.
 - Extended the live test to verify a three-node manifest reports a ready current-generation quorum.
 - Documented the cluster status command in the README.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P8e: Operational Doctor And Runbook
+
+Scope:
+
+- Added `operational` to the cluster status report so operators and scripts can consume one readiness predicate.
+- Added `meerkat-node cluster-doctor --cluster-config`, which prints the cluster status report and exits non-zero unless reachability quorum, readiness quorum, and all-current-generation checks pass.
+- Extended the live test to verify both `cluster-status` and `cluster-doctor` report an operational three-node cluster.
+- Added `docs/runbooks/operations.md` covering startup, health checks, manifest reloads, signing key rotation, snapshots, backup/restore, and failure checks.
+- Linked the runbook and doctor command from the README.
 
 Proof:
 
