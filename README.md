@@ -1,15 +1,15 @@
 # Meerkat
 
-An experimental Rust implementation path for a Meerkat-like control-plane store built on a QuePaxa-inspired consensus core.
+A Rust implementation path for a production-ready, Meerkat-style replicated database built on the full QuePaxa consensus protocol.
 
-The repo starts with the paper model in memory:
+The repository is intentionally starting from a small runnable slice, but the target boundary is the complete database system described by the QuePaxa paper and the Cloudflare Meerkat introduction:
 
 - `quepaxa-core`: proposal types, interval summary register, recorders, and a deterministic one-slot proposer.
 - `meerkat-log`: a slot-ordered decided log over the in-memory core.
 - `meerkat-kv`: a compact key-value and lease state machine applied from log entries.
 - `meerkat-node`: a runnable HTTP node and CLI client with quorum recorder RPCs, client commands, stale reads, and optional local durability.
 
-This is intentionally not a production database. The first goal is still protocol comprehension and deterministic tests, but the current slice already includes a runnable networking layer and durable local replay. Reconfiguration, snapshots/compaction, and operational hardening still come later.
+Production readiness means the implementation must support the full QuePaxa protocol shape, a durable replicated log, transactional KV and leases, automated catch-up, snapshots and compaction, membership reconfiguration, cluster/bootstrap operations, placement-aware deployment, production identity and TLS, observability, operational recovery procedures, and layered verification. Progress toward that boundary is tracked in `docs/implementation-log.md`.
 
 ## Current Slice
 
@@ -69,10 +69,15 @@ Token comparison is constant-time, but the token scheme is still a development m
 
 With `--data-dir`, each node writes JSONL command and recorder logs and replays them on restart.
 
-## Next Work
+## Production Roadmap
 
-- Add randomized/property-test generation on top of `quepaxa-sim`.
-- Extend the formal verification plan in `docs/verification/formal-verification.md`; current Kani harnesses run through `scripts/verify-formal.sh`.
-- Add snapshots/compaction for long-running nodes.
-- Add membership reconfiguration.
-- Add production identity, TLS provisioning, transport hardening, and observability.
+Each milestone must update `docs/implementation-log.md`, pass `cargo fmt --check`, `cargo test`, `scripts/live-test.sh`, run `autoreview`, and land in a commit before the next milestone starts.
+
+P1. Protocol completeness: replace deterministic placeholder priorities with production randomness, implement proposer hedging schedules, and add adaptive leader/hedging optimization.
+P2. Replicated log service: add background catch-up, anti-entropy, durable learned-decision exchange, pipelining, automatic batching, and lag-aware reads.
+P3. Storage lifecycle: add snapshots, compaction, log garbage collection, crash-recovery invariants, and corruption handling.
+P4. Application layer: extend KV and leases into a transactional, serializable application with explicit API contracts and compatibility tests.
+P5. Cluster operations: add membership reconfiguration, bootstrap/join/remove workflows, placement policy hooks, and rolling upgrade rules.
+P6. Production security and transport: add real node identity, TLS/mTLS provisioning, key rotation, authorization boundaries, and hardened request limits.
+P7. Observability and operations: add metrics, tracing, health/readiness semantics, admin tooling, backups, restore drills, and failure-mode runbooks.
+P8. Verification and validation: extend deterministic simulation, property tests, Kani harnesses, and a higher-level protocol model so safety and recovery properties are checked before production release.

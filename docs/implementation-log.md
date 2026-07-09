@@ -1,5 +1,52 @@
 # Implementation Log
 
+## Production Completion Ledger
+
+Goal:
+
+- Build a production-ready database implementing the full QuePaxa protocol and a Meerkat-style replicated service: randomized asynchronous consensus, fast-path leadership, hedging, adaptive scheduling, durable replicated log catch-up, transactional KV and leases, snapshots/compaction, reconfiguration, cluster management, placement, production identity/TLS, observability, tests, and layered verification.
+
+Milestone gate:
+
+- Every milestone must update this log, pass `cargo fmt --check`, `cargo test`, `scripts/live-test.sh`, run `autoreview`, and be committed before the next milestone starts.
+
+Status:
+
+- [x] P0: Replace the MVP boundary with the production target and create this completion ledger.
+- [ ] P1: Production QuePaxa priorities and hedging scheduler.
+- [ ] P2: Adaptive leader and hedging optimization.
+- [ ] P3: Durable replicated log catch-up, anti-entropy, pipelining, and automatic batching.
+- [ ] P4: Snapshots, compaction, log garbage collection, and recovery hardening.
+- [ ] P5: Transactional KV, lease API hardening, and serializability tests.
+- [ ] P6: Membership reconfiguration, bootstrap/join/remove flows, and placement hooks.
+- [ ] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
+- [ ] P8: Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
+- [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
+
+## 2026-07-09 - P0: Production Target Ledger
+
+Scope:
+
+- Corrected the project boundary from experimental/MVP to production-ready database.
+- Added the production roadmap and required milestone gates to the README.
+- Added this completion ledger so future milestones track status, proof, review, and commit history in one place.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Accepted finding: the first ledger draft reused `Milestone 1`, colliding with the existing MVP milestone history. Fixed by moving the production roadmap to the `P0`/`P1` series.
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
 ## 2026-07-08 - Milestone 1: Runnable 3-node MVP
 
 Scope:
