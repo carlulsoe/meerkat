@@ -15,6 +15,7 @@ Status:
 - [x] P0: Replace the MVP boundary with the production target and create this completion ledger.
 - [ ] P1: Production QuePaxa priorities and hedging scheduler.
   - [x] P1a: Runtime OS-backed priorities and explicit client hedge-delay scheduling.
+  - [x] P1b: Server-side hedged proposer activation.
 - [ ] P2: Adaptive leader and hedging optimization.
 - [ ] P3: Durable replicated log catch-up, anti-entropy, pipelining, and automatic batching.
 - [ ] P4: Snapshots, compaction, log garbage collection, and recovery hardening.
@@ -65,6 +66,32 @@ Proof:
 - `cargo test`
 - `scripts/live-test.sh`
 - `scripts/verify-formal.sh`
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported`
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P1b: Server-Side Hedged Proposer Activation
+
+Scope:
+
+- Added peer-only `/command/local` so replicas can ask another replica to propose a command without recursively invoking client-facing hedging.
+- Changed client-facing `/command` handling to activate proposers through a server-side hedge schedule.
+- Ordered server-side hedges as configured leader first, then the receiving node, then remaining configured peers.
+- Added pre-activation cancellation for delayed hedges after the first successful proposer response while allowing already-started proposer tasks to complete.
+- Changed the default hedge delay to 25ms while preserving `--hedge-delay-ms 0` for all-at-once activation.
+- Added schedule tests and README documentation for server-side hedging.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test`
+- `scripts/live-test.sh`
 
 Review:
 

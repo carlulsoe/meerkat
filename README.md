@@ -22,7 +22,7 @@ The implemented core follows the concrete QuePaxa shape from the paper:
 - runtime non-leader phase-0 priorities are drawn from OS randomness; deterministic priorities remain for tests and simulations.
 - the HTTP node fans recorder RPCs out concurrently and accepts the first valid quorum, so configured peer order does not put a slow earlier peer on the critical path.
 - client writes are wrapped in replicated request IDs; retrying or hedging the same request ID returns the original state-machine result without reapplying side effects.
-- clients can pass multiple `--node` values to hedge a write through several replicas. `--hedge-delay-ms` staggers later nodes in the listed order; a delay of `0` keeps the current all-at-once behavior. This is intentionally paired with request IDs so duplicate proposals are safe.
+- client and server-side hedging use a 25ms delayed-activation schedule by default. `--hedge-delay-ms` changes the delay, and `--hedge-delay-ms 0` activates all hedges at once. A node that receives `/command` activates proposers in leader, local, then configured-peer order through a peer-only `/command/local` endpoint. This is intentionally paired with request IDs so duplicate proposals are safe.
 
 ## Run A Local Cluster
 

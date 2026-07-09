@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::{Path as FsPath, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,6 +40,7 @@ pub struct Peer {
 pub struct NodeConfig {
     pub id: NodeId,
     pub leader: Option<NodeId>,
+    pub hedge_delay: Duration,
     pub cluster_token: String,
     pub client_token: String,
     pub data_dir: Option<PathBuf>,
@@ -141,6 +143,7 @@ impl AppState {
             .route("/health", get(health))
             .route("/record", post(record))
             .route("/command", post(command))
+            .route("/command/local", post(command_local))
             .route("/apply", post(apply))
             .route("/stale/{key}", get(stale_get))
             .layer(TraceLayer::new_for_http())
@@ -213,6 +216,57 @@ impl AppState {
                 });
             }
         }
+    }
+
+    async fn propose_client_command_with_hedging(
+        &self,
+        request_id: RequestId,
+        command: Command,
+    ) -> Result<ClientResponse> {
+        let schedule = self.hedge_schedule();
+        let cancel_pending = Arc::new(AtomicBool::new(false));
+        let mut pending = FuturesUnordered::new();
+
+        for (index, peer) in schedule.into_iter().enumerate() {
+            let delay = scheduled_hedge_delay(self.config.hedge_delay, index);
+            let cancel_pending = Arc::clone(&cancel_pending);
+            let request_id = request_id.clone();
+            let command = command.clone();
+
+            if peer.id == self.config.id {
+                let state = self.clone();
+                pending.push(tokio::spawn(async move {
+                    sleep_before_hedge(delay, &cancel_pending).await?;
+                    state.propose_client_command(request_id, command).await
+                }));
+            } else {
+                let client = self.client.clone();
+                let token = self.config.cluster_token.clone();
+                pending.push(tokio::spawn(async move {
+                    sleep_before_hedge(delay, &cancel_pending).await?;
+                    submit_local_command_to_peer(&client, &peer.url, &token, request_id, command)
+                        .await
+                }));
+            }
+        }
+
+        let mut last_error = None;
+        while let Some(result) = pending.next().await {
+            match result {
+                Ok(Ok(response)) => {
+                    cancel_pending.store(true, Ordering::Release);
+                    return Ok(response);
+                }
+                Ok(Err(error)) => last_error = Some(error),
+                Err(error) => last_error = Some(anyhow!("hedged proposer task failed: {error}")),
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| anyhow!("no hedged proposer attempts completed")))
+    }
+
+    fn hedge_schedule(&self) -> Vec<Peer> {
+        hedged_peer_order(&self.config.peers, self.config.leader, self.config.id)
     }
 
     async fn reserve_slot(&self) -> Slot {
@@ -653,6 +707,34 @@ pub async fn submit(
         .context("decode command response")
 }
 
+async fn submit_local_command_to_peer(
+    client: &Client,
+    node: &str,
+    token: &str,
+    request_id: RequestId,
+    command: Command,
+) -> Result<ClientResponse> {
+    let response = client
+        .post(format!("{}/command/local", node.trim_end_matches('/')))
+        .header("x-meerkat-cluster-token", token)
+        .json(&ClientCommand {
+            request_id,
+            command,
+        })
+        .send()
+        .await
+        .context("submit local command to peer")?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        bail!("local command status {status}: {body}");
+    }
+    response
+        .json::<ClientResponse>()
+        .await
+        .context("decode local command response")
+}
+
 pub async fn submit_to_any(
     nodes: &[String],
     token: &str,
@@ -747,6 +829,19 @@ async fn command(
     ensure_client_token(&state, &headers)?;
     Ok(Json(
         state
+            .propose_client_command_with_hedging(request.request_id, request.command)
+            .await?,
+    ))
+}
+
+async fn command_local(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<ClientCommand>,
+) -> Result<Json<ClientResponse>, AppError> {
+    ensure_cluster_token(&state, &headers)?;
+    Ok(Json(
+        state
             .propose_client_command(request.request_id, request.command)
             .await?,
     ))
@@ -839,6 +934,44 @@ fn scheduled_hedge_delay(base: Duration, index: usize) -> Duration {
     base.saturating_mul(multiplier)
 }
 
+async fn sleep_before_hedge(delay: Duration, cancel_pending: &AtomicBool) -> Result<()> {
+    if delay.is_zero() {
+        return Ok(());
+    }
+    tokio::time::sleep(delay).await;
+    if cancel_pending.load(Ordering::Acquire) {
+        bail!("hedge activation cancelled");
+    }
+    Ok(())
+}
+
+fn hedged_peer_order(peers: &[Peer], leader: Option<NodeId>, local: NodeId) -> Vec<Peer> {
+    let mut ordered = Vec::with_capacity(peers.len());
+    let mut seen = HashSet::with_capacity(peers.len());
+
+    if let Some(leader) = leader {
+        push_peer_once(peers, leader, &mut seen, &mut ordered);
+    }
+    push_peer_once(peers, local, &mut seen, &mut ordered);
+
+    for peer in peers {
+        if seen.insert(peer.id) {
+            ordered.push(peer.clone());
+        }
+    }
+
+    ordered
+}
+
+fn push_peer_once(peers: &[Peer], id: NodeId, seen: &mut HashSet<NodeId>, ordered: &mut Vec<Peer>) {
+    if let Some(peer) = peers.iter().find(|peer| peer.id == id) {
+        if !seen.insert(id) {
+            return;
+        }
+        ordered.push(peer.clone());
+    }
+}
+
 fn ensure_cluster_token(state: &AppState, headers: &HeaderMap) -> Result<()> {
     ensure_token(
         headers,
@@ -888,6 +1021,7 @@ mod tests {
         let result = AppState::new(NodeConfig {
             id: 1,
             leader: Some(1),
+            hedge_delay: Duration::ZERO,
             cluster_token: "test".into(),
             client_token: "client".into(),
             data_dir: None,
@@ -911,6 +1045,7 @@ mod tests {
         let result = AppState::new(NodeConfig {
             id: 1,
             leader: Some(1),
+            hedge_delay: Duration::ZERO,
             cluster_token: " ".into(),
             client_token: "client".into(),
             data_dir: None,
@@ -930,6 +1065,31 @@ mod tests {
         assert_eq!(scheduled_hedge_delay(base, 0), Duration::ZERO);
         assert_eq!(scheduled_hedge_delay(base, 1), base);
         assert_eq!(scheduled_hedge_delay(base, 3), Duration::from_millis(75));
+    }
+
+    #[test]
+    fn hedged_peer_order_prefers_leader_then_local_then_configured_order() {
+        let peers = vec![
+            Peer {
+                id: 2,
+                url: "http://127.0.0.1:2".into(),
+            },
+            Peer {
+                id: 1,
+                url: "http://127.0.0.1:1".into(),
+            },
+            Peer {
+                id: 3,
+                url: "http://127.0.0.1:3".into(),
+            },
+        ];
+
+        let ordered = hedged_peer_order(&peers, Some(1), 2)
+            .into_iter()
+            .map(|peer| peer.id)
+            .collect::<Vec<_>>();
+
+        assert_eq!(ordered, vec![1, 2, 3]);
     }
 
     #[test]

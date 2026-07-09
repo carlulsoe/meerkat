@@ -15,7 +15,7 @@ struct Cli {
     token: Option<String>,
     #[arg(long, global = true)]
     request_id: Option<String>,
-    #[arg(long, default_value_t = 0, global = true)]
+    #[arg(long, default_value_t = 25, global = true)]
     hedge_delay_ms: u64,
     #[command(subcommand)]
     command: Commands,
@@ -120,6 +120,7 @@ async fn main() -> Result<()> {
                 NodeConfig {
                     id,
                     leader,
+                    hedge_delay,
                     cluster_token,
                     client_token,
                     data_dir,
