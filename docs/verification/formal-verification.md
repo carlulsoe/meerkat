@@ -41,7 +41,15 @@ Use three layers rather than trying to verify the whole node at once.
 - higher-step catch-up: a lagging proposer can adopt recorder state beyond its next local step;
 - fault behavior: fast-path and phase-2 decisions are reachable, while majority loss is also exercised.
 
-The model is bounded evidence, not an unbounded mathematical proof. Message duplication, arbitrary delay/drop schedules, and restart behavior are expanded separately in the deterministic/property simulator layer.
+The model is bounded evidence, not an unbounded mathematical proof.
+
+### Deterministic Fault-Schedule Simulation
+
+`quepaxa-sim` exposes record requests as cloneable `RecordMessage` values and delivers them separately through `SimCluster::deliver`. This packet boundary lets tests retain and later deliver stale requests, deliver exact duplicates, reorder recipients, omit recipients, and deliver into crashed or recovered recorders.
+
+A deterministic generated-schedule test runs 256 reproducible seeds with 24 fault actions each. Every schedule mixes two proposers with reordered and partial recipient lists, delayed and duplicate record messages, minority/majority crash masks, and recovery. It checks validity and agreement after every decision, then heals all faults and requires both proposers to converge within the configured protocol bound. A focused regression also checks exact-message idempotency and that simulated crash/recovery retains recorder state.
+
+The generator prints its seed on a failure, making every counterexample directly reproducible. These tests explore substantially more schedules than hand-written examples, but they remain bounded testing rather than exhaustive proof over arbitrary executions.
 
 The next high-value checks are:
 
@@ -54,7 +62,7 @@ The next high-value checks are:
 - Kani is the best current fit for this repo's bounded Rust core checks. Keep harnesses small and avoid pulling async/networking code into Kani.
 - Stateright is the most natural Rust-native option for a distributed-system model if we want an explicit model checker that resembles actor code.
 - TLA+ plus Apalache is better for a clean mathematical model of one-slot agreement and log extension, independent of Rust implementation details.
-- Proptest should cover randomized schedules and state-machine sequences too large for model checking.
+- Deterministic seeded generators cover schedules and state-machine sequences too large for exhaustive model checking while keeping counterexamples reproducible. Proptest remains an option if shrinking becomes valuable.
 - Loom is useful only if shared-memory concurrency becomes part of the correctness story.
 - Verus or Creusot may be worth trying later for a stable small core such as the interval summary register or deterministic transition functions, but starting there would slow implementation learning.
 

@@ -116,6 +116,14 @@ pub enum PhaseOutcome<V> {
     Decided(Decision<V>),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordMessage<V> {
+    pub recorder: NodeId,
+    pub slot: Slot,
+    pub step: Step,
+    pub proposal: Proposal<V>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SimCluster<V> {
     recorders: HashMap<NodeId, Recorder<V>>,
@@ -156,19 +164,13 @@ impl<V: Clone + Debug + Ord> SimCluster<V> {
         }
     }
 
-    fn record(
-        &mut self,
-        recorder: NodeId,
-        slot: Slot,
-        step: Step,
-        proposal: Proposal<V>,
-    ) -> Option<RecordReply<V>> {
-        if self.crashed.contains(&recorder) {
+    pub fn deliver(&mut self, message: RecordMessage<V>) -> Option<RecordReply<V>> {
+        if self.crashed.contains(&message.recorder) {
             return None;
         }
         self.recorders
-            .get_mut(&recorder)
-            .map(|recorder| recorder.record(slot, step, proposal))
+            .get_mut(&message.recorder)
+            .map(|recorder| recorder.record(message.slot, message.step, message.proposal))
     }
 
     fn quorum(&self) -> usize {
@@ -193,6 +195,25 @@ impl<V: Clone + Debug + Ord> SimProposer<V> {
         &self.proposal
     }
 
+    pub fn record_message<P: PrioritySource>(
+        &self,
+        recorder: NodeId,
+        priorities: &mut P,
+    ) -> RecordMessage<V> {
+        let mut proposal = self.proposal.clone();
+        let round = self.step / 4;
+        let phase = self.step % 4;
+        if phase == 0 && (self.step > FIRST_ROUND_STEP || !self.is_leader()) {
+            proposal.priority = priorities.priority(round, self.config.proposer, recorder);
+        }
+        RecordMessage {
+            recorder,
+            slot: self.slot,
+            step: self.step,
+            proposal,
+        }
+    }
+
     pub fn drive<P: PrioritySource>(
         &mut self,
         cluster: &mut SimCluster<V>,
@@ -208,7 +229,6 @@ impl<V: Clone + Debug + Ord> SimProposer<V> {
 
         let mut replies = Vec::with_capacity(cluster.quorum());
         let mut seen = HashSet::new();
-        let round = self.step / 4;
         let phase = self.step % 4;
 
         for recorder in delivery_order {
@@ -216,12 +236,8 @@ impl<V: Clone + Debug + Ord> SimProposer<V> {
                 continue;
             }
 
-            let mut proposal = self.proposal.clone();
-            if phase == 0 && (self.step > FIRST_ROUND_STEP || !self.is_leader()) {
-                proposal.priority = priorities.priority(round, self.config.proposer, *recorder);
-            }
-
-            if let Some(reply) = cluster.record(*recorder, self.slot, self.step, proposal) {
+            let message = self.record_message(*recorder, priorities);
+            if let Some(reply) = cluster.deliver(message) {
                 replies.push(reply);
             }
 
@@ -374,6 +390,36 @@ mod tests {
         quorum_loss: bool,
     }
 
+    #[derive(Clone, Copy)]
+    struct ScheduleRng(u64);
+
+    impl ScheduleRng {
+        fn new(seed: u64) -> Self {
+            Self(seed.wrapping_add(1))
+        }
+
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0
+        }
+
+        fn index(&mut self, upper: usize) -> usize {
+            (self.next() as usize) % upper
+        }
+    }
+
+    fn shuffled_recorders(rng: &mut ScheduleRng) -> [NodeId; 3] {
+        let mut recorders = [1, 2, 3];
+        for index in (1..recorders.len()).rev() {
+            let swap_with = rng.index(index + 1);
+            recorders.swap(index, swap_with);
+        }
+        recorders
+    }
+
     fn model_key(state: &OneSlotModel) -> String {
         format!(
             "{:?}|{:?}|{:?}",
@@ -476,6 +522,132 @@ mod tests {
         assert!(coverage.phase_two, "phase-two decision was not reachable");
         assert!(coverage.catch_up, "higher-step catch-up was not reachable");
         assert!(coverage.quorum_loss, "majority crash was not explored");
+    }
+
+    #[test]
+    fn generated_fault_schedules_preserve_agreement_and_recover_progress() {
+        const SEEDS: u64 = 256;
+        const FAULT_ACTIONS: usize = 24;
+        const CRASH_MASKS: [u8; 7] = [0b000, 0b001, 0b010, 0b100, 0b011, 0b101, 0b110];
+        let mut saw_reordered = false;
+        let mut saw_dropped = false;
+        let mut saw_duplicate = false;
+        let mut saw_delayed = false;
+        let mut saw_crash = false;
+        let mut saw_recovery = false;
+        let mut saw_quorum_loss = false;
+
+        for seed in 0..SEEDS {
+            let mut rng = ScheduleRng::new(seed);
+            let mut cluster = SimCluster::new([1, 2, 3]);
+            let mut proposers = [
+                cluster.proposer(0, 0, ProposerConfig::new(1, Some(1))),
+                cluster.proposer(0, 1, ProposerConfig::new(2, Some(1))),
+            ];
+            let mut decisions: [Option<Decision<u8>>; 2] = [None, None];
+            let mut delayed = Vec::<RecordMessage<u8>>::new();
+            let mut crash_mask = 0u8;
+
+            for _ in 0..FAULT_ACTIONS {
+                let next_crash_mask = CRASH_MASKS[rng.index(CRASH_MASKS.len())];
+                saw_crash |= next_crash_mask != 0;
+                saw_recovery |= crash_mask & !next_crash_mask != 0;
+                crash_mask = next_crash_mask;
+                set_crash_mask(&mut cluster, crash_mask);
+
+                if !delayed.is_empty() && rng.index(3) == 0 {
+                    let message = delayed.swap_remove(rng.index(delayed.len()));
+                    let duplicate = rng.index(2) == 0;
+                    cluster.deliver(message.clone());
+                    if duplicate {
+                        cluster.deliver(message);
+                        saw_duplicate = true;
+                    }
+                    saw_delayed = true;
+                }
+
+                let proposer_index = rng.index(proposers.len());
+                if decisions[proposer_index].is_some() {
+                    continue;
+                }
+                let order = shuffled_recorders(&mut rng);
+                saw_reordered |= order != [1, 2, 3];
+                let delivered = 1 + rng.index(order.len());
+                saw_dropped |= delivered < order.len();
+                let mut priorities = DeterministicPriorities::new(32);
+                let delayed_recorder = order[rng.index(order.len())];
+                delayed.push(
+                    proposers[proposer_index].record_message(delayed_recorder, &mut priorities),
+                );
+
+                match proposers[proposer_index].drive(
+                    &mut cluster,
+                    &order[..delivered],
+                    &mut priorities,
+                ) {
+                    Ok(PhaseOutcome::Decided(decision)) => {
+                        assert!([0, 1].contains(&decision.value), "seed {seed}: validity");
+                        decisions[proposer_index] = Some(decision);
+                    }
+                    Ok(PhaseOutcome::Advanced { .. }) => {}
+                    Err(ProposeError::NotEnoughLiveRecorders { .. }) => {
+                        saw_quorum_loss = true;
+                    }
+                    Err(ProposeError::StepLimitExceeded { .. }) => break,
+                    Err(error) => panic!("seed {seed}: unexpected transition error: {error:?}"),
+                }
+                if let [Some(left), Some(right)] = &decisions {
+                    assert_eq!(left.value, right.value, "seed {seed}: agreement");
+                }
+            }
+
+            set_crash_mask(&mut cluster, 0);
+            for proposer_index in 0..proposers.len() {
+                if decisions[proposer_index].is_none() {
+                    decisions[proposer_index] = Some(
+                        drive_until_decided(
+                            &mut proposers[proposer_index],
+                            &mut cluster,
+                            &[1, 2, 3],
+                        )
+                        .unwrap_or_else(|error| {
+                            panic!("seed {seed}: failed to converge after recovery: {error:?}")
+                        }),
+                    );
+                }
+            }
+            let [Some(left), Some(right)] = decisions else {
+                unreachable!("both proposers were driven to decisions")
+            };
+            assert_eq!(left.value, right.value, "seed {seed}: healed agreement");
+        }
+
+        assert!(saw_reordered);
+        assert!(saw_dropped);
+        assert!(saw_duplicate);
+        assert!(saw_delayed);
+        assert!(saw_crash);
+        assert!(saw_recovery);
+        assert!(saw_quorum_loss);
+    }
+
+    #[test]
+    fn duplicate_delivery_and_crash_recovery_preserve_recorder_state() {
+        let mut cluster = SimCluster::new([1, 2, 3]);
+        let proposer = cluster.proposer(0, 7, ProposerConfig::new(1, Some(1)));
+        let mut priorities = DeterministicPriorities::new(32);
+        let message = proposer.record_message(1, &mut priorities);
+
+        let first = cluster.deliver(message.clone()).unwrap();
+        let duplicate = cluster.deliver(message.clone()).unwrap();
+        assert_eq!(first, duplicate, "duplicate delivery must be idempotent");
+
+        cluster.crash(1);
+        assert!(cluster.deliver(message.clone()).is_none());
+        cluster.recover(1);
+        let recovered = cluster.deliver(message).unwrap();
+
+        assert_eq!(first, recovered, "recovery must retain recorder state");
     }
 
     #[test]

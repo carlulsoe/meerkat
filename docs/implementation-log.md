@@ -110,6 +110,35 @@ Commit:
 
 - Landed in the milestone commit containing this log entry.
 
+## 2026-07-10 - FV3: Deterministic Generated Fault Schedules
+
+Scope:
+
+- Added a cloneable record-message type and separate simulator delivery boundary so exact requests can be delayed, duplicated, dropped, reordered, or delivered around recorder crashes.
+- Added 256 deterministic generated schedules with 24 fault actions per seed across two concurrent proposers.
+- Mixed reordered/partial recipient lists, delayed stale messages, exact duplicates, minority and majority crash masks, and recovery transitions.
+- Checked proposed-value validity and agreement during each schedule, then healed all faults and required both proposers to converge within the protocol step bound.
+- Added focused coverage proving duplicate delivery is idempotent and simulated crash/recovery retains recorder state.
+- Documented schedule scope, reproducible failure seeds, convergence requirements, and bounded-testing limitations.
+
+Proof:
+
+- `cargo fmt --all`
+- `cargo fmt --check`
+- `cargo test -p quepaxa-sim` (7 tests passed)
+- `cargo test` (workspace: 106 unit tests and all doc tests passed)
+- `scripts/verify-formal.sh` (all harnesses successful; every reported cover property satisfied)
+- `scripts/live-test.sh` (three-node live test passed)
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.86`).
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
 ## 2026-07-09 - P0: Production Target Ledger
 
 Scope:
