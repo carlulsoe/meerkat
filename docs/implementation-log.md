@@ -576,6 +576,25 @@ Commit:
 
 - Pending.
 
+## 2026-07-10 - Post-Review Reliability Fixes
+
+Scope:
+
+- Bounded request deduplication state to the retained applied-slot history and documented the retry window.
+- Made peer snapshot installation transactional with respect to live in-memory state.
+- Used one captured cluster configuration for peer identity, signature, and generation validation.
+- Replaced crash-sensitive manifest lock-file ownership with an OS advisory lock.
+- Returned specific HTTP status codes for authentication and generation failures.
+- Cleared the strict Clippy warning in client batch sizing.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test`
+- `cargo audit`
+- `scripts/live-test.sh`
+
 ## 2026-07-09 - P7a: Peer RPC Node Identity Binding
 
 Scope:

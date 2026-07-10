@@ -23,7 +23,7 @@ This runbook describes the operational path supported by the current implementat
 - Run nodes with `RUST_LOG=meerkat_node=info,tower_http=debug` for HTTP request/response tracing.
 - Use `RUST_LOG=meerkat_node=debug,tower_http=debug` only during targeted debugging, because peer RPCs and catch-up traffic can be noisy under load.
 - Keep client and cluster tokens out of log aggregation queries and dashboards. The current tracing layer records request metadata and response outcomes, not request bodies.
-- Correlate client retries with explicit `--request-id` values when reproducing idempotency or CAS behavior.
+- Correlate client retries with explicit `--request-id` values when reproducing idempotency or CAS behavior. Request IDs are retained for the most recent 1,024 applied slots; retries outside that window are treated as new requests.
 
 ## TLS
 

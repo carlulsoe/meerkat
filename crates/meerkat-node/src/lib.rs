@@ -138,7 +138,7 @@ struct QueuedClientCommand {
 
 type ClientBatchResult = std::result::Result<ClientResponse, String>;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct NodeState {
     recorder: Recorder<Command>,
     kv: KvState,
@@ -668,9 +668,11 @@ impl AppState {
                 fetch_decisions_from_peer(
                     &client,
                     &peer.url,
-                    &token,
-                    sender,
-                    &signing_key,
+                    PeerRequestAuth {
+                        token: &token,
+                        sender,
+                        signing_key: &signing_key,
+                    },
                     cluster_generation,
                     from,
                 )
@@ -902,9 +904,11 @@ impl AppState {
                         submit_local_command_to_peer(
                             &client,
                             &peer.url,
-                            &token,
-                            sender,
-                            &signing_key,
+                            PeerRequestAuth {
+                                token: &token,
+                                sender,
+                                signing_key: &signing_key,
+                            },
                             config.cluster_generation,
                             request_id,
                             command,
@@ -1088,9 +1092,11 @@ impl AppState {
                         reqwest::Method::POST,
                         &url,
                         "/record",
-                        &token,
-                        sender,
-                        &signing_key,
+                        PeerRequestAuth {
+                            token: &token,
+                            sender,
+                            signing_key: &signing_key,
+                        },
                         &request,
                     )
                     .await
@@ -1164,9 +1170,11 @@ impl AppState {
                     reqwest::Method::POST,
                     &url,
                     "/apply",
-                    &token,
-                    sender,
-                    &signing_key,
+                    PeerRequestAuth {
+                        token: &token,
+                        sender,
+                        signing_key: &signing_key,
+                    },
                     &request,
                 )
                 .await;
@@ -1231,14 +1239,29 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+fn collect_request_ids(command: &Command, retained: &mut HashSet<RequestId>) {
+    match command {
+        Command::Request { id, command } => {
+            retained.insert(id.clone());
+            collect_request_ids(command, retained);
+        }
+        Command::Batch { commands } => {
+            for command in commands {
+                collect_request_ids(command, retained);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn client_batch_take(queue: &VecDeque<QueuedClientCommand>, config: &NodeConfig) -> usize {
     let limit = CLIENT_BATCH_LIMIT.min(queue.len());
     let mut commands = Vec::new();
     let mut take = 0;
 
-    for index in 0..limit {
+    for (index, queued) in queue.iter().take(limit).enumerate() {
         let mut candidate = commands.clone();
-        candidate.push(queue[index].command.clone());
+        candidate.push(queued.command.clone());
         let proposed = if candidate.len() == 1 {
             candidate[0].clone()
         } else {
@@ -1355,35 +1378,37 @@ impl NodeState {
         if snapshot.next_apply <= self.next_apply {
             return Ok(());
         }
+        let mut candidate = self.clone();
         let future_decisions = self
             .decided
             .range(snapshot.next_apply..)
             .map(|(slot, command)| (*slot, command.clone()))
             .collect::<Vec<_>>();
-        self.kv = snapshot.kv;
-        self.decided = snapshot.decided;
-        self.applied_commands = snapshot.applied_commands;
-        self.applied_results = snapshot.applied_results;
-        self.next_apply = snapshot.next_apply;
-        self.next_propose = snapshot.next_propose.max(snapshot.next_apply);
+        candidate.kv = snapshot.kv;
+        candidate.decided = snapshot.decided;
+        candidate.applied_commands = snapshot.applied_commands;
+        candidate.applied_results = snapshot.applied_results;
+        candidate.next_apply = snapshot.next_apply;
+        candidate.next_propose = snapshot.next_propose.max(snapshot.next_apply);
         for (slot, command) in future_decisions {
-            if let Some(existing) = self.decided.get(&slot) {
+            if let Some(existing) = candidate.decided.get(&slot) {
                 if existing != &command {
                     bail!("conflicting future decision while installing snapshot for slot {slot}");
                 }
             } else {
-                self.decided.insert(slot, command);
+                candidate.decided.insert(slot, command);
             }
         }
-        self.last_snapshot_next_apply = snapshot.next_apply;
-        self.persisted_slots = self
+        candidate.last_snapshot_next_apply = snapshot.next_apply;
+        candidate.persisted_slots = candidate
             .applied_commands
             .keys()
-            .chain(self.decided.keys())
+            .chain(candidate.decided.keys())
             .copied()
             .collect();
-        self.prune_retained_history();
-        self.persist_snapshot()?;
+        candidate.prune_retained_history();
+        candidate.persist_snapshot()?;
+        *self = candidate;
         Ok(())
     }
 
@@ -1434,6 +1459,11 @@ impl NodeState {
         let retain_from = self.next_apply.saturating_sub(RETAIN_APPLIED_SLOTS);
         self.applied_commands.retain(|slot, _| *slot >= retain_from);
         self.applied_results.retain(|slot, _| *slot >= retain_from);
+        let mut retained_request_ids = HashSet::new();
+        for command in self.applied_commands.values().chain(self.decided.values()) {
+            collect_request_ids(command, &mut retained_request_ids);
+        }
+        self.kv.retain_request_ids(&retained_request_ids);
     }
 
     fn persist_snapshot_if_due(&mut self) -> Result<()> {
@@ -2382,24 +2412,26 @@ fn write_cluster_manifest_unlocked(path: &FsPath, manifest: &ClusterManifest) ->
 }
 
 struct ClusterManifestLock {
-    path: PathBuf,
+    _file: fs::File,
 }
 
 impl ClusterManifestLock {
     fn acquire(path: &FsPath) -> Result<Self> {
         let lock_path = path.with_extension("json.lock");
-        OpenOptions::new()
+        let file = OpenOptions::new()
+            .read(true)
             .write(true)
-            .create_new(true)
+            .create(true)
+            .truncate(false)
             .open(&lock_path)
             .with_context(|| format!("acquire cluster manifest lock {}", lock_path.display()))?;
-        Ok(Self { path: lock_path })
-    }
-}
-
-impl Drop for ClusterManifestLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        file.try_lock().with_context(|| {
+            format!(
+                "cluster manifest lock {} is already held",
+                lock_path.display()
+            )
+        })?;
+        Ok(Self { _file: file })
     }
 }
 
@@ -2779,9 +2811,7 @@ pub async fn submit_with_tls(
 async fn submit_local_command_to_peer(
     client: &Client,
     node: &str,
-    token: &str,
-    sender: NodeId,
-    signing_key: &str,
+    auth: PeerRequestAuth<'_>,
     cluster_generation: u64,
     request_id: RequestId,
     command: Command,
@@ -2791,9 +2821,7 @@ async fn submit_local_command_to_peer(
         reqwest::Method::POST,
         node,
         "/command/local",
-        token,
-        sender,
-        signing_key,
+        auth,
         &PeerClientCommand {
             cluster_generation,
             request: ClientCommand {
@@ -2818,24 +2846,14 @@ async fn submit_local_command_to_peer(
 async fn fetch_decisions_from_peer(
     client: &Client,
     node: &str,
-    token: &str,
-    sender: NodeId,
-    signing_key: &str,
+    auth: PeerRequestAuth<'_>,
     cluster_generation: u64,
     from: Slot,
 ) -> Result<DecisionBatch> {
     let path = decision_path(from, cluster_generation);
-    let response = signed_empty_request(
-        client,
-        reqwest::Method::GET,
-        node,
-        &path,
-        token,
-        sender,
-        signing_key,
-    )
-    .await
-    .context("fetch decisions from peer")?;
+    let response = signed_empty_request(client, reqwest::Method::GET, node, &path, auth)
+        .await
+        .context("fetch decisions from peer")?;
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
@@ -2855,23 +2873,28 @@ fn decision_path(from: Slot, cluster_generation: u64) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PeerRequestAuth<'a> {
+    token: &'a str,
+    sender: NodeId,
+    signing_key: &'a str,
+}
+
 async fn signed_json_request<T: Serialize>(
     client: &Client,
     method: reqwest::Method,
     node: &str,
     path: &str,
-    token: &str,
-    sender: NodeId,
-    signing_key: &str,
+    auth: PeerRequestAuth<'_>,
     body: &T,
 ) -> Result<reqwest::Response> {
     let body = serde_json::to_vec(body).context("encode signed peer request")?;
     let (timestamp, signature) =
-        peer_signature_headers(signing_key, method.as_str(), path, sender, &body)?;
+        peer_signature_headers(auth.signing_key, method.as_str(), path, auth.sender, &body)?;
     client
         .request(method, format!("{}{}", node.trim_end_matches('/'), path))
-        .header("x-meerkat-cluster-token", token)
-        .header("x-meerkat-node-id", sender.to_string())
+        .header("x-meerkat-cluster-token", auth.token)
+        .header("x-meerkat-node-id", auth.sender.to_string())
         .header("x-meerkat-timestamp-ms", timestamp)
         .header("x-meerkat-signature", signature)
         .header(CONTENT_TYPE, "application/json")
@@ -2886,16 +2909,14 @@ async fn signed_empty_request(
     method: reqwest::Method,
     node: &str,
     path: &str,
-    token: &str,
-    sender: NodeId,
-    signing_key: &str,
+    auth: PeerRequestAuth<'_>,
 ) -> Result<reqwest::Response> {
     let (timestamp, signature) =
-        peer_signature_headers(signing_key, method.as_str(), path, sender, &[])?;
+        peer_signature_headers(auth.signing_key, method.as_str(), path, auth.sender, &[])?;
     client
         .request(method, format!("{}{}", node.trim_end_matches('/'), path))
-        .header("x-meerkat-cluster-token", token)
-        .header("x-meerkat-node-id", sender.to_string())
+        .header("x-meerkat-cluster-token", auth.token)
+        .header("x-meerkat-node-id", auth.sender.to_string())
         .header("x-meerkat-timestamp-ms", timestamp)
         .header("x-meerkat-signature", signature)
         .send()
@@ -3243,8 +3264,10 @@ async fn record(
     headers: HeaderMap,
     Json(request): Json<PeerRecordRequest>,
 ) -> Result<Json<RecordReply<Command>>, AppError> {
-    ensure_signed_cluster_peer(&state, &headers, "POST", "/record", &request)?;
-    ensure_cluster_generation(&state.config(), request.cluster_generation)?;
+    let config = state.config();
+    ensure_signed_cluster_peer(&config, &headers, "POST", "/record", &request)
+        .map_err(AppError::forbidden)?;
+    ensure_cluster_generation(&config, request.cluster_generation).map_err(AppError::conflict)?;
     Ok(Json(state.record_local(request.request).await?))
 }
 
@@ -3253,7 +3276,7 @@ async fn command(
     headers: HeaderMap,
     Json(request): Json<ClientCommand>,
 ) -> Result<Json<ClientResponse>, AppError> {
-    ensure_client_token(&state, &headers)?;
+    ensure_client_token(&state, &headers).map_err(AppError::unauthorized)?;
     Ok(Json(
         state
             .propose_client_command_with_hedging(request.request_id, request.command)
@@ -3266,8 +3289,10 @@ async fn command_local(
     headers: HeaderMap,
     Json(request): Json<PeerClientCommand>,
 ) -> Result<Json<ClientResponse>, AppError> {
-    ensure_signed_cluster_peer(&state, &headers, "POST", "/command/local", &request)?;
-    ensure_cluster_generation(&state.config(), request.cluster_generation)?;
+    let config = state.config();
+    ensure_signed_cluster_peer(&config, &headers, "POST", "/command/local", &request)
+        .map_err(AppError::forbidden)?;
+    ensure_cluster_generation(&config, request.cluster_generation).map_err(AppError::conflict)?;
     Ok(Json(
         state
             .propose_client_command(request.request.request_id, request.request.command)
@@ -3280,8 +3305,10 @@ async fn apply(
     headers: HeaderMap,
     Json(request): Json<PeerApplyRequest>,
 ) -> Result<Json<CommandResult>, AppError> {
-    ensure_signed_cluster_peer(&state, &headers, "POST", "/apply", &request)?;
-    ensure_cluster_generation(&state.config(), request.cluster_generation)?;
+    let config = state.config();
+    ensure_signed_cluster_peer(&config, &headers, "POST", "/apply", &request)
+        .map_err(AppError::forbidden)?;
+    ensure_cluster_generation(&config, request.cluster_generation).map_err(AppError::conflict)?;
     Ok(Json(state.apply_local(request.request).await?))
 }
 
@@ -3291,13 +3318,15 @@ async fn decisions(
     Path(from): Path<Slot>,
     Query(query): Query<DecisionQuery>,
 ) -> Result<Json<DecisionBatch>, AppError> {
+    let config = state.config();
     ensure_signed_cluster_peer_empty(
-        &state,
+        &config,
         &headers,
         "GET",
         &decision_path(from, query.cluster_generation),
-    )?;
-    ensure_cluster_generation(&state.config(), query.cluster_generation)?;
+    )
+    .map_err(AppError::forbidden)?;
+    ensure_cluster_generation(&config, query.cluster_generation).map_err(AppError::conflict)?;
     Ok(Json(state.decisions_since(from).await))
 }
 
@@ -3305,7 +3334,7 @@ async fn reload_cluster_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<ReloadClusterResponse>, AppError> {
-    ensure_cluster_token(&state, &headers)?;
+    ensure_cluster_token(&state, &headers).map_err(AppError::unauthorized)?;
     Ok(Json(state.reload_cluster_manifest()?))
 }
 
@@ -3313,7 +3342,7 @@ async fn snapshot_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<SnapshotResponse>, AppError> {
-    ensure_cluster_token(&state, &headers)?;
+    ensure_cluster_token(&state, &headers).map_err(AppError::unauthorized)?;
     Ok(Json(state.force_snapshot().await?))
 }
 
@@ -3322,7 +3351,7 @@ async fn stale_get(
     headers: HeaderMap,
     Path(key): Path<String>,
 ) -> Result<Json<HashMap<&'static str, Option<String>>>, AppError> {
-    ensure_client_token(&state, &headers)?;
+    ensure_client_token(&state, &headers).map_err(AppError::unauthorized)?;
     let inner = state.inner.lock().await;
     Ok(Json(HashMap::from([(
         "value",
@@ -3331,21 +3360,46 @@ async fn stale_get(
 }
 
 #[derive(Debug)]
-struct AppError(anyhow::Error);
+struct AppError {
+    status: StatusCode,
+    error: anyhow::Error,
+}
+
+impl AppError {
+    fn unauthorized(error: anyhow::Error) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            error,
+        }
+    }
+
+    fn forbidden(error: anyhow::Error) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            error,
+        }
+    }
+
+    fn conflict(error: anyhow::Error) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            error,
+        }
+    }
+}
 
 impl IntoResponse for AppError {
     fn into_response(self) -> axum::response::Response {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            self.0.to_string(),
-        )
-            .into_response()
+        (self.status, self.error.to_string()).into_response()
     }
 }
 
 impl From<anyhow::Error> for AppError {
     fn from(error: anyhow::Error) -> Self {
-        Self(error)
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            error,
+        }
     }
 }
 
@@ -3442,9 +3496,12 @@ fn ensure_cluster_token(state: &AppState, headers: &HeaderMap) -> Result<()> {
     )
 }
 
-fn ensure_cluster_peer(state: &AppState, headers: &HeaderMap) -> Result<NodeId> {
-    ensure_cluster_token(state, headers)?;
-    let config = state.config();
+fn ensure_cluster_peer(config: &NodeConfig, headers: &HeaderMap) -> Result<NodeId> {
+    ensure_token(
+        headers,
+        "x-meerkat-cluster-token",
+        config.cluster_token.as_str(),
+    )?;
     let raw = headers
         .get("x-meerkat-node-id")
         .and_then(|value| value.to_str().ok())
@@ -3462,34 +3519,33 @@ fn ensure_cluster_peer(state: &AppState, headers: &HeaderMap) -> Result<NodeId> 
 }
 
 fn ensure_signed_cluster_peer<T: Serialize>(
-    state: &AppState,
+    config: &NodeConfig,
     headers: &HeaderMap,
     method: &str,
     path: &str,
     body: &T,
 ) -> Result<NodeId> {
     let body = serde_json::to_vec(body).context("encode peer request for signature check")?;
-    ensure_signed_cluster_peer_bytes(state, headers, method, path, &body)
+    ensure_signed_cluster_peer_bytes(config, headers, method, path, &body)
 }
 
 fn ensure_signed_cluster_peer_empty(
-    state: &AppState,
+    config: &NodeConfig,
     headers: &HeaderMap,
     method: &str,
     path: &str,
 ) -> Result<NodeId> {
-    ensure_signed_cluster_peer_bytes(state, headers, method, path, &[])
+    ensure_signed_cluster_peer_bytes(config, headers, method, path, &[])
 }
 
 fn ensure_signed_cluster_peer_bytes(
-    state: &AppState,
+    config: &NodeConfig,
     headers: &HeaderMap,
     method: &str,
     path: &str,
     body: &[u8],
 ) -> Result<NodeId> {
-    let node_id = ensure_cluster_peer(state, headers)?;
-    let config = state.config();
+    let node_id = ensure_cluster_peer(config, headers)?;
     let keys = config
         .peer_signing_keys
         .get(&node_id)
@@ -3619,7 +3675,7 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 fn decode_hex(raw: &str) -> Result<Vec<u8>> {
-    if raw.len() % 2 != 0 {
+    if !raw.len().is_multiple_of(2) {
         bail!("hex signature has odd length");
     }
     raw.as_bytes()
@@ -3803,16 +3859,16 @@ mod tests {
         let state = two_peer_state();
         let headers = cluster_headers(Some(2));
 
-        assert_eq!(ensure_cluster_peer(&state, &headers).unwrap(), 2);
+        assert_eq!(ensure_cluster_peer(&state.config(), &headers).unwrap(), 2);
     }
 
     #[test]
     fn cluster_peer_identity_rejects_missing_unknown_and_self_ids() {
         let state = two_peer_state();
 
-        assert!(ensure_cluster_peer(&state, &cluster_headers(None)).is_err());
-        assert!(ensure_cluster_peer(&state, &cluster_headers(Some(3))).is_err());
-        assert!(ensure_cluster_peer(&state, &cluster_headers(Some(1))).is_err());
+        assert!(ensure_cluster_peer(&state.config(), &cluster_headers(None)).is_err());
+        assert!(ensure_cluster_peer(&state.config(), &cluster_headers(Some(3))).is_err());
+        assert!(ensure_cluster_peer(&state.config(), &cluster_headers(Some(1))).is_err());
     }
 
     #[test]
@@ -3826,7 +3882,8 @@ mod tests {
         let headers = signed_cluster_headers(2, "node-2-key", "POST", "/apply", &body);
 
         assert_eq!(
-            ensure_signed_cluster_peer(&state, &headers, "POST", "/apply", &request).unwrap(),
+            ensure_signed_cluster_peer(&state.config(), &headers, "POST", "/apply", &request)
+                .unwrap(),
             2
         );
     }
@@ -3849,12 +3906,19 @@ mod tests {
         let current_headers = signed_cluster_headers(2, "node-2-key", "POST", "/apply", &body);
 
         assert_eq!(
-            ensure_signed_cluster_peer(&state, &old_headers, "POST", "/apply", &request).unwrap(),
+            ensure_signed_cluster_peer(&state.config(), &old_headers, "POST", "/apply", &request)
+                .unwrap(),
             2
         );
         assert_eq!(
-            ensure_signed_cluster_peer(&state, &current_headers, "POST", "/apply", &request)
-                .unwrap(),
+            ensure_signed_cluster_peer(
+                &state.config(),
+                &current_headers,
+                "POST",
+                "/apply",
+                &request
+            )
+            .unwrap(),
             2
         );
     }
@@ -3870,10 +3934,15 @@ mod tests {
 
         let mut missing = cluster_headers(Some(2));
         missing.insert("x-meerkat-timestamp-ms", "1".parse().unwrap());
-        assert!(ensure_signed_cluster_peer(&state, &missing, "POST", "/apply", &request).is_err());
+        assert!(
+            ensure_signed_cluster_peer(&state.config(), &missing, "POST", "/apply", &request)
+                .is_err()
+        );
 
         let mut bad = signed_cluster_headers(2, "wrong-key", "POST", "/apply", &body);
-        assert!(ensure_signed_cluster_peer(&state, &bad, "POST", "/apply", &request).is_err());
+        assert!(
+            ensure_signed_cluster_peer(&state.config(), &bad, "POST", "/apply", &request).is_err()
+        );
 
         let stale_timestamp = current_time_millis()
             .unwrap()
@@ -3888,7 +3957,9 @@ mod tests {
             "x-meerkat-signature",
             encode_hex(&stale_signature).parse().unwrap(),
         );
-        assert!(ensure_signed_cluster_peer(&state, &bad, "POST", "/apply", &request).is_err());
+        assert!(
+            ensure_signed_cluster_peer(&state.config(), &bad, "POST", "/apply", &request).is_err()
+        );
     }
 
     #[tokio::test]
@@ -3908,9 +3979,10 @@ mod tests {
         let body = serde_json::to_vec(&request).unwrap();
         let headers = signed_cluster_headers(2, "node-2-key", "POST", "/apply", &body);
 
-        assert!(apply(State(state.clone()), headers, Json(request))
+        let error = apply(State(state.clone()), headers, Json(request))
             .await
-            .is_err());
+            .unwrap_err();
+        assert_eq!(error.into_response().status(), StatusCode::CONFLICT);
         let inner = state.inner.lock().await;
         assert_eq!(inner.next_apply, 0);
         assert_eq!(inner.kv.stale_value("stale-generation"), None);
@@ -5966,5 +6038,140 @@ mod tests {
 
         assert_eq!(restored.kv.stale_value("ok"), Some("yes"));
         assert_eq!(restored.next_apply, 1);
+    }
+
+    #[test]
+    fn pruning_history_bounds_request_deduplication_state() {
+        let mut state = load_node_state(1, None).unwrap();
+        let old = RequestId("old".into());
+        let recent = RequestId("recent".into());
+        let old_command = Command::Request {
+            id: old.clone(),
+            command: Box::new(Command::Put {
+                key: "old-key".into(),
+                value: "first".into(),
+            }),
+        };
+        let recent_command = Command::Request {
+            id: recent.clone(),
+            command: Box::new(Command::Put {
+                key: "recent-key".into(),
+                value: "first".into(),
+            }),
+        };
+        state.kv.apply(old_command.clone());
+        state.kv.apply(recent_command.clone());
+        state.applied_commands.insert(0, old_command);
+        state.applied_commands.insert(2, recent_command);
+        state.next_apply = RETAIN_APPLIED_SLOTS + 2;
+
+        state.prune_retained_history();
+
+        assert_eq!(
+            state.kv.apply(Command::Request {
+                id: old,
+                command: Box::new(Command::Put {
+                    key: "old-key".into(),
+                    value: "second".into(),
+                }),
+            }),
+            CommandResult::Written
+        );
+        assert_eq!(state.kv.stale_value("old-key"), Some("second"));
+        assert_eq!(
+            state.kv.apply(Command::Request {
+                id: recent.clone(),
+                command: Box::new(Command::Put {
+                    key: "recent-key".into(),
+                    value: "second".into(),
+                }),
+            }),
+            CommandResult::RequestMismatch { id: recent }
+        );
+    }
+
+    #[test]
+    fn rejected_snapshot_does_not_mutate_live_state() {
+        let mut state = load_node_state(1, None).unwrap();
+        state
+            .apply_decision(
+                3,
+                Command::Put {
+                    key: "future".into(),
+                    value: "local".into(),
+                },
+            )
+            .unwrap();
+        let mut snapshot_kv = KvState::default();
+        snapshot_kv.apply(Command::Put {
+            key: "snapshot".into(),
+            value: "should-not-install".into(),
+        });
+        let snapshot = NodeSnapshot {
+            next_apply: 3,
+            next_propose: 3,
+            kv: snapshot_kv,
+            decided: BTreeMap::from([(
+                3,
+                Command::Put {
+                    key: "future".into(),
+                    value: "conflicting".into(),
+                },
+            )]),
+            applied_commands: BTreeMap::new(),
+            applied_results: BTreeMap::new(),
+        };
+
+        assert!(state.install_snapshot(snapshot).is_err());
+        assert_eq!(state.next_apply, 0);
+        assert_eq!(state.next_propose, 0);
+        assert_eq!(state.kv.stale_value("snapshot"), None);
+        assert_eq!(
+            state.decided.get(&3),
+            Some(&Command::Put {
+                key: "future".into(),
+                value: "local".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn manifest_lock_ignores_stale_file_and_excludes_concurrent_writer() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let manifest = tempdir.path().join("cluster.json");
+        let lock_path = manifest.with_extension("json.lock");
+        fs::write(&lock_path, "left by a terminated writer").unwrap();
+
+        let first = ClusterManifestLock::acquire(&manifest).unwrap();
+        assert!(ClusterManifestLock::acquire(&manifest).is_err());
+        drop(first);
+        ClusterManifestLock::acquire(&manifest).unwrap();
+    }
+
+    #[test]
+    fn signed_peer_checks_use_one_captured_configuration() {
+        let state = two_peer_state();
+        let config = state.config();
+        let request = PeerApplyRequest {
+            cluster_generation: config.cluster_generation,
+            request: ApplyRequest {
+                slot: 0,
+                command: Command::Get { key: "k".into() },
+            },
+        };
+        let body = serde_json::to_vec(&request).unwrap();
+        let headers = signed_cluster_headers(2, "node-2-key", "POST", "/apply", &body);
+        state
+            .config
+            .lock()
+            .unwrap()
+            .peers
+            .retain(|peer| peer.id == 1);
+
+        assert_eq!(
+            ensure_signed_cluster_peer(&config, &headers, "POST", "/apply", &request).unwrap(),
+            2
+        );
+        assert!(ensure_cluster_generation(&config, request.cluster_generation).is_ok());
     }
 }
