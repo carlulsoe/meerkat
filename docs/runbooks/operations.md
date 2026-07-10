@@ -24,6 +24,8 @@ This runbook describes the operational path supported by the current implementat
 - Use `RUST_LOG=meerkat_node=debug,tower_http=debug` only during targeted debugging, because peer RPCs and catch-up traffic can be noisy under load.
 - Keep client and cluster tokens out of log aggregation queries and dashboards. The current tracing layer records request metadata and response outcomes, not request bodies.
 - Correlate client retries with explicit `--request-id` values when reproducing idempotency or CAS behavior. Request IDs are retained for the most recent 1,024 applied slots; retries outside that window are treated as new requests.
+- Consensus commands intentionally have no built-in total wall-clock deadline: under asynchronous delay or a lost majority they remain pending instead of converting delay into a protocol failure. Automation that needs a deadline should cancel externally and retry with the same request ID while it remains inside the retention window.
+- Quorum RPC collection returns as soon as a valid majority responds and cancels losing hedged attempts, so an unresponsive minority does not hold successful operations open. Detached best-effort apply broadcasts are bounded to 30 seconds; periodic and pre-proposal catch-up repair any missed broadcast.
 
 ## TLS
 

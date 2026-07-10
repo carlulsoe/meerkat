@@ -198,6 +198,41 @@ Commit:
 
 - Landed in the milestone commit containing this log entry.
 
+## 2026-07-10 - FV6: Majority-Driven Runtime Liveness
+
+Scope:
+
+- Removed the production 256-round protocol cutoff from both `quepaxa-core` defaults and the HTTP node while preserving explicit bounded simulator configurations.
+- Made protocol step advancement overflow-safe.
+- Removed the 64 competing-slot attempt ceiling, the 1,024 catch-up-batch ceiling, and the three-second ordered-result wait ceiling.
+- Removed the default three-second total deadline from peer quorum clients and client consensus submissions; operational point queries retain bounded timeouts.
+- Preserved majority responsiveness by returning on the first valid quorum and added a live slow-minority proposal regression.
+- Added regressions that decide beyond the former round limit and succeed after more than the former slot-attempt limit.
+- Verified runtime OS priorities exclude reserved values.
+- Aborted losing hedged proposer tasks and bounded detached best-effort apply broadcasts to prevent unbounded orphan work; anti-entropy repairs missed broadcasts.
+- Documented pending-under-delay semantics and external deadline/retry guidance.
+
+Proof:
+
+- `cargo fmt --all`
+- `cargo fmt --check`
+- `cargo test -p meerkat-node --lib` (75 tests passed)
+- `cargo test -p meerkat-node proposer_continues_beyond_the_legacy_round_limit -- --nocapture`
+- `cargo test -p meerkat-node client_command_retries_past_the_legacy_slot_attempt_limit -- --nocapture`
+- `cargo test -p meerkat-node proposal_does_not_wait_for_a_non_quorum_slow_peer -- --nocapture`
+- `cargo test` (workspace: 116 unit tests and all doc tests passed)
+- `scripts/verify-formal.sh` (all harnesses successful; every reported cover property satisfied)
+- `scripts/live-test.sh` (three-node live test passed)
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.86`).
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
 ## 2026-07-09 - P0: Production Target Ledger
 
 Scope:

@@ -313,7 +313,7 @@ impl ProposerConfig {
             proposer,
             leader,
             highest_priority: u64::MAX,
-            step_limit: 4 * 256,
+            step_limit: Step::MAX,
         }
     }
 
@@ -417,6 +417,9 @@ impl<V: Clone + Debug + Ord> Cluster<V> {
                     }
                     _ => unreachable!("phase is step modulo 4"),
                 }
+                if step == config.step_limit {
+                    break;
+                }
                 step += 1;
             } else if replies.iter().any(|reply| reply.step > step) {
                 let catch_up = catch_up_to_higher_step(step, &replies)?
@@ -424,6 +427,9 @@ impl<V: Clone + Debug + Ord> Cluster<V> {
                 step = catch_up.0;
                 proposal = catch_up.1;
             } else {
+                if step == config.step_limit {
+                    break;
+                }
                 step += 1;
             }
         }

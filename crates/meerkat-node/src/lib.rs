@@ -39,11 +39,10 @@ type HmacSha256 = Hmac<Sha256>;
 
 const DURABLE_FORMAT_VERSION: u32 = 1;
 const HIGHEST_PRIORITY: Priority = u64::MAX;
-const STEP_LIMIT: Step = 4 * 256;
 const DECISION_BATCH_LIMIT: usize = 256;
-const CATCH_UP_BATCH_LIMIT: usize = 1024;
 const CLIENT_BATCH_LIMIT: usize = 16;
 const CLIENT_BATCH_WINDOW: Duration = Duration::from_millis(10);
+const BEST_EFFORT_APPLY_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_INTERVAL: Slot = 8;
 const RETAIN_APPLIED_SLOTS: u64 = 1024;
 const PEER_SIGNATURE_WINDOW: Duration = Duration::from_secs(5 * 60);
@@ -354,7 +353,7 @@ impl AppState {
             client_command_lock: Arc::new(Mutex::new(())),
             client_batcher: Arc::new(Mutex::new(ClientBatcher::default())),
             hedge_observations: Arc::new(StdMutex::new(HedgeObservations::default())),
-            client: build_http_client(Duration::from_secs(3), &outbound_tls)
+            client: build_http_client(Duration::ZERO, &outbound_tls)
                 .context("build HTTP client")?,
         })
     }
@@ -617,7 +616,7 @@ impl AppState {
     }
 
     async fn catch_up_from_peers(&self) -> Result<()> {
-        for _ in 0..CATCH_UP_BATCH_LIMIT {
+        loop {
             let before = self.next_apply().await;
             self.catch_up_batch(before).await?;
             let after = self.next_apply().await;
@@ -625,8 +624,6 @@ impl AppState {
                 return Ok(());
             }
         }
-
-        bail!("catch-up exceeded {CATCH_UP_BATCH_LIMIT} batches");
     }
 
     async fn next_apply(&self) -> Slot {
@@ -803,7 +800,6 @@ impl AppState {
     ) -> Result<Vec<ClientResponse>> {
         self.catch_up_from_peers().await?;
         let _command_guard = self.client_command_lock.lock().await;
-        let mut attempts = 0;
         let commands = entries
             .iter()
             .map(|entry| entry.command.clone())
@@ -817,11 +813,6 @@ impl AppState {
         };
 
         loop {
-            attempts += 1;
-            if attempts > 64 {
-                bail!("could not place command after {attempts} slot attempts");
-            }
-
             let slot = self.reserve_slot().await;
             let decision = self.propose_slot(slot, proposed.clone()).await?;
             let result = self
@@ -932,6 +923,9 @@ impl AppState {
                 Ok((_peer_id, Ok(success))) => {
                     self.record_hedge_success(success.peer_id, success.elapsed);
                     cancel_pending.store(true, Ordering::Release);
+                    for attempt in pending.iter() {
+                        attempt.abort();
+                    }
                     return Ok(success.response);
                 }
                 Ok((peer_id, Err(error))) => {
@@ -977,7 +971,7 @@ impl AppState {
         let mut step = FIRST_ROUND_STEP;
         let mut proposal = Proposal::new(HIGHEST_PRIORITY, self.config().id, value);
 
-        while step <= STEP_LIMIT {
+        loop {
             let phase = step % 4;
             let replies = self.record_quorum(slot, step, &proposal).await?;
 
@@ -1018,7 +1012,9 @@ impl AppState {
                     }
                     _ => unreachable!("phase is step modulo 4"),
                 }
-                step += 1;
+                step = step
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("protocol step overflow for slot {slot}"))?;
             } else if let Some(reply) = replies
                 .iter()
                 .filter(|reply| reply.step > step)
@@ -1030,11 +1026,11 @@ impl AppState {
                     .clone()
                     .ok_or_else(|| anyhow!("missing catch-up proposal at step {step}"))?;
             } else {
-                step += 1;
+                step = step
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("protocol step overflow for slot {slot}"))?;
             }
         }
-
-        bail!("step limit exceeded for slot {slot}");
     }
 
     async fn record_quorum(
@@ -1165,20 +1161,23 @@ impl AppState {
             let sender = config.id;
             let signing_key = config.node_signing_key.clone();
             tokio::spawn(async move {
-                let response = signed_json_request(
-                    &client,
-                    reqwest::Method::POST,
-                    &url,
-                    "/apply",
-                    PeerRequestAuth {
-                        token: &token,
-                        sender,
-                        signing_key: &signing_key,
-                    },
-                    &request,
+                if let Ok(Ok(response)) = tokio::time::timeout(
+                    BEST_EFFORT_APPLY_TIMEOUT,
+                    signed_json_request(
+                        &client,
+                        reqwest::Method::POST,
+                        &url,
+                        "/apply",
+                        PeerRequestAuth {
+                            token: &token,
+                            sender,
+                            signing_key: &signing_key,
+                        },
+                        &request,
+                    ),
                 )
-                .await;
-                if let Ok(response) = response {
+                .await
+                {
                     let _ = response.error_for_status();
                 }
             });
@@ -1192,7 +1191,7 @@ impl AppState {
     }
 
     async fn wait_for_applied_result(&self, slot: Slot) -> Result<CommandResult> {
-        for _ in 0..300 {
+        loop {
             {
                 let state = self.inner.lock().await;
                 if let Some(result) = state.applied_results.get(&slot) {
@@ -1201,8 +1200,6 @@ impl AppState {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-
-        bail!("timed out waiting for slot {slot} to apply");
     }
 }
 
@@ -1290,7 +1287,7 @@ fn command_fits_peer_request_budget(command: &Command, config: &NodeConfig) -> b
 fn peer_command_request_bytes(command: &Command, config: &NodeConfig) -> Result<usize> {
     let record = RecordRequest {
         slot: Slot::MAX,
-        step: STEP_LIMIT,
+        step: Step::MAX,
         proposal: Proposal::new(HIGHEST_PRIORITY, config.id, command.clone()),
     };
     let record = PeerRecordRequest {
@@ -2678,7 +2675,10 @@ fn build_server_tls_config(
 }
 
 fn build_http_client(timeout: Duration, tls_config: &OutboundTlsConfig) -> Result<Client> {
-    let mut builder = Client::builder().timeout(timeout);
+    let mut builder = Client::builder();
+    if !timeout.is_zero() {
+        builder = builder.timeout(timeout);
+    }
     if tls_config.ca_cert_path.is_some() || tls_config.client_cert_path.is_some() {
         install_rustls_crypto_provider();
         builder = builder.use_rustls_tls();
@@ -2793,7 +2793,7 @@ pub async fn submit_with_tls(
     command: Command,
     tls_config: &OutboundTlsConfig,
 ) -> Result<ClientResponse> {
-    let client = build_http_client(Duration::from_secs(3), tls_config)?;
+    let client = build_http_client(Duration::ZERO, tls_config)?;
     let response = client
         .post(format!("{}/command", node.trim_end_matches('/')))
         .header("x-meerkat-client-token", token)
@@ -5221,6 +5221,82 @@ mod tests {
         assert_eq!(read.result, CommandResult::Value(Some("visible".into())));
     }
 
+    #[tokio::test]
+    async fn proposer_continues_beyond_the_legacy_round_limit() {
+        const LEGACY_STEP_LIMIT: Step = 4 * 256;
+        let state = single_peer_state();
+        state
+            .record_local(RecordRequest {
+                slot: 0,
+                step: LEGACY_STEP_LIMIT + 4,
+                proposal: Proposal::new(
+                    HIGHEST_PRIORITY,
+                    2,
+                    Command::Put {
+                        key: "ahead".into(),
+                        value: "value".into(),
+                    },
+                ),
+            })
+            .await
+            .unwrap();
+
+        let decision = tokio::time::timeout(
+            Duration::from_secs(1),
+            state.propose_slot(
+                0,
+                Command::Put {
+                    key: "local".into(),
+                    value: "value".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(decision.step > LEGACY_STEP_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn client_command_retries_past_the_legacy_slot_attempt_limit() {
+        const LEGACY_SLOT_ATTEMPTS: Slot = 64;
+        let state = single_peer_state();
+        for slot in 0..=LEGACY_SLOT_ATTEMPTS {
+            state
+                .record_local(RecordRequest {
+                    slot,
+                    step: FIRST_ROUND_STEP,
+                    proposal: Proposal::new(
+                        HIGHEST_PRIORITY,
+                        2,
+                        Command::Get {
+                            key: format!("occupied-{slot}"),
+                        },
+                    ),
+                })
+                .await
+                .unwrap();
+        }
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            state.propose_client_command(
+                RequestId("after-contention".into()),
+                Command::Put {
+                    key: "eventual".into(),
+                    value: "success".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(response.slot, LEGACY_SLOT_ATTEMPTS + 1);
+        assert_eq!(response.result, CommandResult::Written);
+    }
+
     #[test]
     fn decisions_since_exports_applied_and_pending_decisions() {
         let mut state = empty_node_state();
@@ -5637,6 +5713,105 @@ mod tests {
         slow_server.abort();
     }
 
+    #[tokio::test]
+    async fn proposal_does_not_wait_for_a_non_quorum_slow_peer() {
+        let source_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source_url = format!("http://{}", source_listener.local_addr().unwrap());
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_url = format!("http://{}", slow_listener.local_addr().unwrap());
+        let local_url = "http://127.0.0.1:1".to_string();
+        let source = AppState::new(NodeConfig {
+            id: 1,
+            leader: Some(2),
+            cluster_generation: 14,
+            hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            node_signing_key: "node-1-key".into(),
+            peer_signing_keys: signing_keys(&[(2, "node-2-key"), (3, "node-3-key")]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
+            data_dir: None,
+            cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
+            peers: vec![
+                Peer {
+                    id: 1,
+                    url: source_url.clone(),
+                },
+                Peer {
+                    id: 2,
+                    url: local_url.clone(),
+                },
+                Peer {
+                    id: 3,
+                    url: slow_url.clone(),
+                },
+            ],
+        })
+        .unwrap();
+        let source_server = {
+            let source = source.clone();
+            tokio::spawn(async move {
+                axum::serve(source_listener, source.router()).await.unwrap();
+            })
+        };
+        let slow_server = tokio::spawn(async move {
+            let _ = slow_listener.accept().await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let proposer = AppState::new(NodeConfig {
+            id: 2,
+            leader: Some(2),
+            cluster_generation: 14,
+            hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            node_signing_key: "node-2-key".into(),
+            peer_signing_keys: signing_keys(&[(1, "node-1-key"), (3, "node-3-key")]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
+            data_dir: None,
+            cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
+            peers: vec![
+                Peer {
+                    id: 1,
+                    url: source_url,
+                },
+                Peer {
+                    id: 2,
+                    url: local_url,
+                },
+                Peer {
+                    id: 3,
+                    url: slow_url,
+                },
+            ],
+        })
+        .unwrap();
+
+        let decision = tokio::time::timeout(
+            Duration::from_secs(1),
+            proposer.propose_slot(
+                0,
+                Command::Put {
+                    key: "majority".into(),
+                    value: "available".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(decision.fast_path);
+        source_server.abort();
+        slow_server.abort();
+    }
+
     #[test]
     fn apply_decision_rejects_conflicting_decisions() {
         let mut state = empty_node_state();
@@ -5753,6 +5928,15 @@ mod tests {
             unanimous_first_with_priority(&replies, HIGHEST_PRIORITY),
             None
         );
+    }
+
+    #[test]
+    fn runtime_random_priorities_never_use_reserved_values() {
+        for _ in 0..1_024 {
+            let priority = random_non_leader_priority();
+            assert!(priority > 0);
+            assert!(priority < HIGHEST_PRIORITY);
+        }
     }
 
     #[test]

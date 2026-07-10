@@ -290,7 +290,13 @@ impl<V: Clone + Debug + Ord> SimProposer<V> {
                 }
                 _ => unreachable!("phase is step modulo 4"),
             }
-            self.step += 1;
+            self.step = self
+                .step
+                .checked_add(1)
+                .ok_or(ProposeError::StepLimitExceeded {
+                    slot: self.slot,
+                    step_limit: self.config.step_limit,
+                })?;
         } else if let Some(reply) = replies
             .iter()
             .filter(|reply| reply.step > self.step)
@@ -302,7 +308,13 @@ impl<V: Clone + Debug + Ord> SimProposer<V> {
                 .clone()
                 .ok_or(ProposeError::MissingProposal { step: self.step })?;
         } else {
-            self.step += 1;
+            self.step = self
+                .step
+                .checked_add(1)
+                .ok_or(ProposeError::StepLimitExceeded {
+                    slot: self.slot,
+                    step_limit: self.config.step_limit,
+                })?;
         }
 
         Ok(PhaseOutcome::Advanced {

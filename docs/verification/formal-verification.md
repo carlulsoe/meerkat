@@ -67,6 +67,14 @@ Snapshot installation intentionally precedes command/recorder log compaction. Re
 
 Runtime membership reloads require every old majority to intersect every new majority and fence peer traffic by manifest generation. An exhaustive test enumerates all 961 pairs of non-empty membership subsets over five node IDs, enumerates all majority quorums for both configurations, and proves the implementation predicate accepts exactly the pairs where every old/new quorum pair intersects. Integration tests also require rejected generation/member/key transitions to leave active configuration unchanged.
 
+### Runtime Liveness Boundaries
+
+Production proposer configuration uses the full `Step` domain rather than a 256-round cutoff, with overflow-safe advancement; bounded step limits remain available for simulation. The network node likewise retries competing slots, drains catch-up batches, and waits for ordered application without small fixed-attempt or wall-clock termination. Client consensus submissions and peer quorum RPCs have no default total HTTP deadline.
+
+Quorum requests are concurrent and return after the first valid majority, dropping outstanding request futures. A live network test pairs local and responsive remote recorders with a third peer that accepts a connection but never responds, and requires a fast-path decision within one second. Other regressions catch up beyond the former round limit and win only after more than the former 64 competing-slot attempts. Runtime phase-0 priorities use `OsRng` and exclude the reserved zero and leader-maximum values.
+
+Unbounded protocol waiting does not mean unbounded detached work: losing hedged proposer tasks are aborted after a winner, and best-effort apply broadcasts have a 30-second task lifetime. Missing broadcasts are repaired by anti-entropy. Callers that require a business deadline must cancel externally and retry with the same retained request ID; cancellation is not interpreted as consensus failure.
+
 ## Tool Notes
 
 - Kani is the best current fit for this repo's bounded Rust core checks. Keep harnesses small and avoid pulling async/networking code into Kani.
