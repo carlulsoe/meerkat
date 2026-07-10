@@ -31,7 +31,7 @@ use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, Semaphore};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 
@@ -42,6 +42,7 @@ const HIGHEST_PRIORITY: Priority = u64::MAX;
 const DECISION_BATCH_LIMIT: usize = 256;
 const CLIENT_BATCH_LIMIT: usize = 16;
 const CLIENT_BATCH_WINDOW: Duration = Duration::from_millis(10);
+const CLIENT_PIPELINE_LIMIT: usize = 8;
 const HEDGE_EPOCH_COMMANDS: u64 = 8;
 const BEST_EFFORT_APPLY_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_INTERVAL: Slot = 8;
@@ -120,8 +121,8 @@ pub struct AppState {
     config: Arc<StdMutex<NodeConfig>>,
     client: Client,
     inner: Arc<Mutex<NodeState>>,
-    client_command_lock: Arc<Mutex<()>>,
     client_batcher: Arc<Mutex<ClientBatcher>>,
+    proposal_pipeline: Arc<Semaphore>,
     hedge_observations: Arc<StdMutex<HedgeObservations>>,
 }
 
@@ -355,8 +356,8 @@ impl AppState {
         Ok(Self {
             inner: Arc::new(Mutex::new(node_state)),
             config: Arc::new(StdMutex::new(config)),
-            client_command_lock: Arc::new(Mutex::new(())),
             client_batcher: Arc::new(Mutex::new(ClientBatcher::default())),
+            proposal_pipeline: Arc::new(Semaphore::new(CLIENT_PIPELINE_LIMIT)),
             hedge_observations: Arc::new(StdMutex::new(HedgeObservations::default())),
             client: build_http_client(Duration::ZERO, &outbound_tls)
                 .context("build HTTP client")?,
@@ -784,20 +785,23 @@ impl AppState {
                 batcher.queue.drain(..take).collect::<Vec<_>>()
             };
 
-            let responses = self.propose_client_batch(&entries).await;
-            match responses {
-                Ok(responses) => {
-                    for (entry, response) in entries.into_iter().zip(responses) {
-                        let _ = entry.reply.send(Ok(response));
+            let state = self.clone();
+            tokio::spawn(async move {
+                let responses = state.propose_client_batch(&entries).await;
+                match responses {
+                    Ok(responses) => {
+                        for (entry, response) in entries.into_iter().zip(responses) {
+                            let _ = entry.reply.send(Ok(response));
+                        }
+                    }
+                    Err(error) => {
+                        let error = error.to_string();
+                        for entry in entries {
+                            let _ = entry.reply.send(Err(error.clone()));
+                        }
                     }
                 }
-                Err(error) => {
-                    let error = error.to_string();
-                    for entry in entries {
-                        let _ = entry.reply.send(Err(error.clone()));
-                    }
-                }
-            }
+            });
         }
     }
 
@@ -805,8 +809,12 @@ impl AppState {
         &self,
         entries: &[QueuedClientCommand],
     ) -> Result<Vec<ClientResponse>> {
+        let _pipeline_permit = self
+            .proposal_pipeline
+            .acquire()
+            .await
+            .map_err(|_| anyhow!("proposal pipeline closed"))?;
         self.catch_up_from_peers().await?;
-        let _command_guard = self.client_command_lock.lock().await;
         let commands = entries
             .iter()
             .map(|entry| entry.command.clone())
@@ -5521,6 +5529,63 @@ mod tests {
         }
         assert_eq!(inner.kv.stale_value("batch/a"), Some("one"));
         assert_eq!(inner.kv.stale_value("batch/b"), Some("two"));
+    }
+
+    #[tokio::test]
+    async fn batcher_drains_later_batches_while_earlier_slots_are_in_flight() {
+        let state = single_peer_state();
+        let held_permits = state
+            .proposal_pipeline
+            .clone()
+            .acquire_many_owned(CLIENT_PIPELINE_LIMIT as u32)
+            .await
+            .unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(CLIENT_BATCH_LIMIT + 2));
+        let mut submissions = Vec::new();
+        for index in 0..=CLIENT_BATCH_LIMIT {
+            let state = state.clone();
+            let barrier = Arc::clone(&barrier);
+            submissions.push(tokio::spawn(async move {
+                barrier.wait().await;
+                state
+                    .propose_client_command_with_role(
+                        RequestId(format!("pipeline-{index}")),
+                        Command::Put {
+                            key: format!("pipeline/{index}"),
+                            value: index.to_string(),
+                        },
+                        true,
+                    )
+                    .await
+                    .unwrap()
+            }));
+        }
+        barrier.wait().await;
+
+        tokio::time::sleep(CLIENT_BATCH_WINDOW * 4).await;
+        {
+            let batcher = state.client_batcher.lock().await;
+            assert!(
+                batcher.queue.is_empty(),
+                "later batch remained queued behind an in-flight slot"
+            );
+        }
+        drop(held_permits);
+
+        let mut slots = HashSet::new();
+        for submission in submissions {
+            let response = tokio::time::timeout(Duration::from_secs(2), submission)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.result, CommandResult::Written);
+            slots.insert(response.slot);
+        }
+        assert_eq!(
+            slots.len(),
+            2,
+            "17 commands should form two pipelined slots"
+        );
     }
 
     #[test]

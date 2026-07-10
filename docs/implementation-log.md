@@ -264,6 +264,36 @@ Commit:
 
 - Landed in the milestone commit containing this log entry.
 
+## 2026-07-10 - FV7b: Bounded Multi-Slot Proposal Pipelining
+
+Scope:
+
+- Removed whole-command serialization after retaining atomic slot reservation and ordered decision application.
+- Changed the client batch driver to launch each drained batch independently so later batches can enter consensus while earlier slots remain in flight.
+- Added an eight-permit proposal semaphore to bound concurrent consensus instances and resource use.
+- Preserved the 16-command per-slot batching cap, per-caller responses, request-ID semantics, and gap-buffered state-machine order.
+- Added a deterministic regression that holds every pipeline permit, submits 17 commands, proves both batches drain before either proposal can start, then releases the pipeline and requires successful completion in exactly two slots.
+- Documented the concurrency bound, unique-slot reservation, and out-of-order-decision handling.
+
+Proof:
+
+- `cargo fmt --all`
+- `cargo fmt --check`
+- `cargo test -p meerkat-node batcher_drains_later_batches_while_earlier_slots_are_in_flight -- --nocapture`
+- `cargo test` (workspace: 120 unit tests and all doc tests passed)
+- `scripts/verify-formal.sh` (all harnesses successful; every reported cover property satisfied)
+- `scripts/live-test.sh` (three-node live test passed)
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Infrastructure disposition: the first invocation reached the Codex engine usage limit before producing a review; the identical bundle was rerun after the stated reset time.
+- Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.82`).
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
 ## 2026-07-09 - P0: Production Target Ledger
 
 Scope:

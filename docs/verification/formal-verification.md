@@ -81,6 +81,12 @@ The hedge optimizer divides local submissions into fixed eight-command epochs. S
 
 Leader selection affects the protocol rather than only client routing: the signed peer-local command carries a `priority_leader` nomination, and only the first scheduled proposer uses the reserved maximum priority in phase zero. All later hedges use OS-random non-reserved priorities. Tests require stable epoch leaders, two exploration epochs per replica, exploitation of the best measured replica, and fast-path control by the nominated leader. Schedules are local performance hints and may differ across frontends; QuePaxa safety permits concurrent maximum-priority attempts, while disagreement only reduces fast-path efficiency.
 
+### Multi-Slot Pipelining
+
+The client batcher launches consensus for later batches without waiting for earlier slots to decide, bounded by an eight-permit proposal semaphore. Slot reservation remains atomic under the node-state mutex, so concurrent instances receive distinct slots. Learned decisions continue through the same gap-buffered ordered apply path verified above, allowing later slots to finish consensus before earlier slots without reordering state-machine effects.
+
+A pipeline regression acquires every proposal permit to hold consensus instances before slot reservation, submits 17 concurrent commands (one more than the 16-command batch cap), and requires the queue to drain into two proposal tasks while both remain blocked. After releasing permits, all commands must complete successfully in exactly two distinct slots. This distinguishes real pipeline draining from sequential batching while preserving a deterministic concurrency bound.
+
 ## Tool Notes
 
 - Kani is the best current fit for this repo's bounded Rust core checks. Keep harnesses small and avoid pulling async/networking code into Kani.
