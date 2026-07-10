@@ -30,6 +30,7 @@ The implemented core follows the concrete QuePaxa shape from the paper:
 - nodes expose peer-only decided-log batches through `/decisions/{from}` and perform periodic plus pre-proposal catch-up from peers, allowing restarted or lagging nodes to pull missed applied or pending decisions without waiting for the next local write.
 - normal `get` operations are replicated log commands: they wait for all lower decided slots to apply and therefore observe every write ordered before them. `stale-get` is the explicitly weaker local-only API and may omit writes that the contacted replica has not caught up.
 - the replicated-log layer is application-neutral: `StateMachine` binds any ordered event/output types, while `ApplicationHost` routes opaque byte events to multiple named applications and snapshots/restores them atomically. The shipped `KvApplication` adapter serializes the existing transactional KV/lease commands and results as JSON; the node CLI remains the built-in KV-facing adapter.
+- `scripts/evaluate-global.sh` emits a reproducible JSON evaluation over real protocol transitions up to 50 replicas and an explicit five-region synthetic RTT model. The report separates agreement/progress checks from modeled latency and makes no measured WAN-throughput claim.
 - nodes can bootstrap from a shared cluster manifest with static membership and a configured fast-path leader. Given a manifest of developer-allowed locations, `cluster-plan-placement` automatically selects an odd replica set that spreads members across regions and zones and retains quorum after any single selected-zone loss. Secrets, signing keys, and TLS material stay outside the manifest and are supplied through CLI flags or environment variables.
 
 ## Run A Local Cluster
@@ -38,6 +39,7 @@ Build and run the automated proof:
 
 ```bash
 scripts/live-test.sh
+scripts/evaluate-global.sh
 ```
 
 Start three nodes manually:

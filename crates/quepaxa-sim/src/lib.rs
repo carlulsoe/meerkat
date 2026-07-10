@@ -109,6 +109,8 @@ use quepaxa_core::{
     Decision, DeterministicPriorities, NodeId, PrioritySource, Proposal, ProposeError,
     ProposerConfig, RecordReply, Recorder, Slot, Step, FIRST_ROUND_STEP,
 };
+#[cfg(not(kani))]
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PhaseOutcome<V> {
@@ -380,6 +382,216 @@ fn unanimous_first_with_priority<V: Clone + Ord>(
     }
 }
 
+#[cfg(not(kani))]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GlobalEvaluationReport {
+    pub methodology: String,
+    pub scale: Vec<ScaleEvaluation>,
+    pub wan: WanEvaluation,
+}
+
+#[cfg(not(kani))]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ScaleEvaluation {
+    pub replicas: usize,
+    pub quorum: usize,
+    pub minority_faults: usize,
+    pub minority_progress: bool,
+    pub quorum_loss_faults: usize,
+    pub quorum_loss_blocks: bool,
+    pub healed_progress: bool,
+    pub competing_proposers_agree: bool,
+}
+
+#[cfg(not(kani))]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WanEvaluation {
+    pub model: String,
+    pub regions: Vec<String>,
+    pub round_trip_ms: Vec<Vec<u64>>,
+    pub hedge_delay_ms: u64,
+    pub slow_leader_penalty_ms: u64,
+    pub healthy_leader_ms: u64,
+    pub slow_leader_without_hedging_ms: u64,
+    pub slow_leader_with_hedging_ms: u64,
+    pub crashed_leader_with_hedging_ms: u64,
+    pub majority_loss_has_no_completion: bool,
+}
+
+#[cfg(not(kani))]
+pub fn global_evaluation_report() -> Result<GlobalEvaluationReport, ProposeError> {
+    let scale = [3, 5, 9, 25, 50]
+        .into_iter()
+        .map(evaluate_scale)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(GlobalEvaluationReport {
+        methodology: "Deterministic protocol transitions for scale/fault outcomes; explicit synthetic RTT model for latency. Modeled milliseconds are not measured throughput or production-WAN benchmarks.".into(),
+        scale,
+        wan: evaluate_wan_model(),
+    })
+}
+
+#[cfg(not(kani))]
+fn evaluate_scale(replicas: usize) -> Result<ScaleEvaluation, ProposeError> {
+    let ids = (1..=replicas as NodeId).collect::<Vec<_>>();
+    let quorum = replicas / 2 + 1;
+    let minority_faults = replicas - quorum;
+    let quorum_loss_faults = minority_faults + 1;
+
+    let mut minority_cluster = SimCluster::new(ids.iter().copied());
+    for id in ids.iter().rev().take(minority_faults) {
+        minority_cluster.crash(*id);
+    }
+    let live_order = ids
+        .iter()
+        .copied()
+        .filter(|id| !minority_cluster.crashed.contains(id))
+        .collect::<Vec<_>>();
+    let mut minority_proposer = minority_cluster.proposer(0, 7_u8, ProposerConfig::new(1, Some(1)));
+    let minority_progress =
+        drive_until_decided(&mut minority_proposer, &mut minority_cluster, &live_order).is_ok();
+
+    let mut lost_cluster = SimCluster::new(ids.iter().copied());
+    for id in ids.iter().rev().take(quorum_loss_faults) {
+        lost_cluster.crash(*id);
+    }
+    let mut lost_proposer = lost_cluster.proposer(0, 7_u8, ProposerConfig::new(1, Some(1)));
+    let mut priorities = DeterministicPriorities::new(1024);
+    let quorum_loss_blocks = matches!(
+        lost_proposer.drive(&mut lost_cluster, &ids, &mut priorities),
+        Err(ProposeError::NotEnoughLiveRecorders { .. })
+    );
+    for id in &ids {
+        lost_cluster.recover(*id);
+    }
+    let healed_progress = drive_until_decided(&mut lost_proposer, &mut lost_cluster, &ids).is_ok();
+
+    let mut competing_cluster = SimCluster::new(ids.iter().copied());
+    let mut left = competing_cluster.proposer(1, 1_u8, ProposerConfig::new(1, None));
+    let mut right =
+        competing_cluster.proposer(1, 2_u8, ProposerConfig::new(replicas as NodeId, None));
+    let ascending = ids.clone();
+    let descending = ids.iter().rev().copied().collect::<Vec<_>>();
+    let mut priorities = DeterministicPriorities::new(1024);
+    let _ = left.drive(
+        &mut competing_cluster,
+        &ascending[..quorum],
+        &mut priorities,
+    )?;
+    let _ = right.drive(
+        &mut competing_cluster,
+        &descending[..quorum],
+        &mut priorities,
+    )?;
+    let left = drive_until_decided(&mut left, &mut competing_cluster, &ascending)?;
+    let right = drive_until_decided(&mut right, &mut competing_cluster, &descending)?;
+
+    Ok(ScaleEvaluation {
+        replicas,
+        quorum,
+        minority_faults,
+        minority_progress,
+        quorum_loss_faults,
+        quorum_loss_blocks,
+        healed_progress,
+        competing_proposers_agree: left.value == right.value,
+    })
+}
+
+#[cfg(not(kani))]
+fn evaluate_wan_model() -> WanEvaluation {
+    let regions = ["Tokyo", "Mumbai", "Singapore", "Ireland", "Sao Paulo"]
+        .map(str::to_string)
+        .to_vec();
+    let round_trip_ms = vec![
+        vec![0, 110, 70, 230, 300],
+        vec![110, 0, 80, 130, 230],
+        vec![70, 80, 0, 190, 280],
+        vec![230, 130, 190, 0, 190],
+        vec![300, 230, 280, 190, 0],
+    ];
+    let hedge_delay_ms = 25;
+    let slow_leader_penalty_ms = 500;
+    let healthy_leader_ms = modeled_quorum_round_trip(&round_trip_ms, 0, &[], 0).unwrap();
+    let slow_leader_without_hedging_ms =
+        modeled_quorum_round_trip(&round_trip_ms, 0, &[], slow_leader_penalty_ms).unwrap();
+    let penalties = [slow_leader_penalty_ms, 0, 0, 0, 0];
+    let slow_leader_with_hedging_ms =
+        modeled_hedged_completion(&round_trip_ms, &[], &penalties, hedge_delay_ms).unwrap();
+    let crashed_leader_with_hedging_ms =
+        modeled_hedged_completion(&round_trip_ms, &[0], &[0; 5], hedge_delay_ms).unwrap();
+
+    WanEvaluation {
+        model: "Five-region synthetic RTT matrix using the paper's Tokyo/Mumbai/Singapore/Ireland/Sao-Paulo topology. Leader completion is one quorum RTT; later hedges use three quorum RTTs. Inputs are report data, not measurements.".into(),
+        regions,
+        round_trip_ms,
+        hedge_delay_ms,
+        slow_leader_penalty_ms,
+        healthy_leader_ms,
+        slow_leader_without_hedging_ms,
+        slow_leader_with_hedging_ms,
+        crashed_leader_with_hedging_ms,
+        majority_loss_has_no_completion: modeled_hedged_completion(
+            &[
+                vec![0, 110, 70, 230, 300],
+                vec![110, 0, 80, 130, 230],
+                vec![70, 80, 0, 190, 280],
+                vec![230, 130, 190, 0, 190],
+                vec![300, 230, 280, 190, 0],
+            ],
+            &[0, 1, 2],
+            &[0; 5],
+            hedge_delay_ms,
+        )
+        .is_none(),
+    }
+}
+
+#[cfg(not(kani))]
+fn modeled_quorum_round_trip(
+    round_trip_ms: &[Vec<u64>],
+    proposer: usize,
+    crashed: &[usize],
+    proposer_penalty_ms: u64,
+) -> Option<u64> {
+    let quorum = round_trip_ms.len() / 2 + 1;
+    let mut live = round_trip_ms[proposer]
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !crashed.contains(index))
+        .map(|(_, latency)| latency.saturating_add(proposer_penalty_ms))
+        .collect::<Vec<_>>();
+    if live.len() < quorum {
+        return None;
+    }
+    live.sort_unstable();
+    Some(live[quorum - 1])
+}
+
+#[cfg(not(kani))]
+fn modeled_hedged_completion(
+    round_trip_ms: &[Vec<u64>],
+    crashed: &[usize],
+    proposer_penalties_ms: &[u64],
+    hedge_delay_ms: u64,
+) -> Option<u64> {
+    (0..round_trip_ms.len())
+        .filter(|proposer| !crashed.contains(proposer))
+        .filter_map(|proposer| {
+            modeled_quorum_round_trip(
+                round_trip_ms,
+                proposer,
+                crashed,
+                proposer_penalties_ms[proposer],
+            )
+            .map(|round_trip| {
+                let rounds = if proposer == 0 { 1 } else { 3 };
+                hedge_delay_ms * proposer as u64 + round_trip * rounds
+            })
+        })
+        .min()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,6 +649,44 @@ mod tests {
             "{:?}|{:?}|{:?}",
             state.cluster, state.proposers, state.decisions
         )
+    }
+
+    #[test]
+    fn global_evaluation_is_reproducible_and_covers_blog_scale() {
+        let report = global_evaluation_report().unwrap();
+        let repeated = global_evaluation_report().unwrap();
+
+        assert_eq!(report, repeated);
+        assert_eq!(
+            report
+                .scale
+                .iter()
+                .map(|scenario| scenario.replicas)
+                .collect::<Vec<_>>(),
+            vec![3, 5, 9, 25, 50]
+        );
+        for scenario in &report.scale {
+            assert!(scenario.minority_progress);
+            assert!(scenario.quorum_loss_blocks);
+            assert!(scenario.healed_progress);
+            assert!(scenario.competing_proposers_agree);
+            assert_eq!(
+                scenario.minority_faults + scenario.quorum,
+                scenario.replicas
+            );
+            assert_eq!(scenario.quorum_loss_faults, scenario.minority_faults + 1);
+        }
+        for row in 0..report.wan.round_trip_ms.len() {
+            assert_eq!(report.wan.round_trip_ms[row][row], 0);
+            for column in 0..report.wan.round_trip_ms.len() {
+                assert_eq!(
+                    report.wan.round_trip_ms[row][column],
+                    report.wan.round_trip_ms[column][row]
+                );
+            }
+        }
+        assert!(report.wan.slow_leader_with_hedging_ms < report.wan.slow_leader_without_hedging_ms);
+        assert!(report.wan.majority_loss_has_no_completion);
     }
 
     fn set_crash_mask(cluster: &mut SimCluster<u8>, mask: u8) {

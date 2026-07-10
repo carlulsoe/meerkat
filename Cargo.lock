@@ -1378,6 +1378,8 @@ version = "0.1.0"
 dependencies = [
  "kani-verifier",
  "quepaxa-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

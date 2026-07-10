@@ -107,6 +107,12 @@ The planner computes majority size and the maximum replica faults tolerated, rep
 
 The host snapshots every named application in deterministic name order and restores through a cloned candidate, rejecting mismatched application sets and leaving live state unchanged if any restore fails. `KvState` implements the typed state-machine contract, `KvStore` executes through the generic driver, and `KvApplication` provides JSON command/result/snapshot encoding for the existing transactional KV and lease implementation. Tests drive two isolated KV applications through one replicated arbitrary-event log and verify snapshot rollback. This is an in-process application SDK boundary; the shipped HTTP/CLI adapter intentionally exposes the built-in KV application rather than dynamic code loading.
 
+### Global-Scale Fault And Latency Evaluation
+
+`scripts/evaluate-global.sh` serializes a deterministic, claim-scoped report. Its scale half drives production recorder/simulator transitions at 3, 5, 9, 25, and 50 replicas. For every size it requires progress with the largest minority of crashed recorders, a quorum error after one more crash, progress after all recorders recover, and agreement between two competing proposers initially delivered to reversed quorums.
+
+Its latency half uses a serialized symmetric synthetic RTT matrix for the paper's Tokyo, Mumbai, Singapore, Ireland, and São Paulo topology. It models the nominated leader as one quorum RTT, later hedges as three quorum RTTs, a 25ms activation stagger, and an explicit 500ms slow-leader penalty. A regression requires byte-for-value reproducibility across repeated reports, matrix symmetry/zero diagonal, lower modeled slow-leader completion with hedging, and no modeled completion after majority loss. These milliseconds are arithmetic model outputs, not measured benchmarks or source performance reproductions; real multi-region deployment evidence remains an external validation boundary.
+
 ## Tool Notes
 
 - Kani is the best current fit for this repo's bounded Rust core checks. Keep harnesses small and avoid pulling async/networking code into Kani.

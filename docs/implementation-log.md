@@ -54,6 +54,9 @@ Status:
   - [x] P8e: Operational doctor command and runbook.
   - [x] P8f: Request tracing documentation and observability closeout.
 - [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
+  - [x] P9a: Bounded one-slot model and generated deterministic fault schedules.
+  - [x] P9b: Reproducible scale/fault evaluation through 50 replicas and explicit five-region latency model.
+  - [ ] P9c: Final claim-to-evidence reconciliation report.
 
 ## 2026-07-10 - FV1: Non-Vacuous Kani Proofs And Shared KV Transitions
 
@@ -397,6 +400,36 @@ Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Accepted P2 finding: a public `state_mut` accessor allowed callers to bypass the decided log and directly mutate replicated state. Removed the escape hatch and replaced it with a narrow `SnapshotStateMachine` capture/install recovery contract; the multi-KV test now performs every normal mutation through decided events.
+- Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.84`).
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-10 - FV8c: Global-Scale Fault And Latency Evaluation
+
+Scope:
+
+- Added a deterministic JSON evaluation command and wrapper script.
+- Drove the production recorder/simulator proposer transitions at 3, 5, 9, 25, and 50 replicas.
+- Required progress at the maximum crash minority, blocking when one additional crash removes quorum, progress after healing, and agreement between competing reversed-quorum proposers at every size.
+- Added an explicit symmetric synthetic RTT matrix for the paper's five AWS regions and modeled healthy, slow, hedged, crashed-leader, and majority-loss cases.
+- Serialized every latency-model input and labeled all milliseconds as model outputs rather than measurements or throughput claims.
+- Added a reproducibility regression and a claim-scoped evaluation note distinguishing local protocol evidence from the external real-deployment boundary.
+- Kept the report-only binary out of Kani builds with a no-op proof configuration entry point after the formal gate exposed the initial conditional-compilation mismatch.
+
+Proof:
+
+- `cargo fmt --all -- --check`
+- `cargo test -p quepaxa-sim global_evaluation_is_reproducible_and_covers_blog_scale -- --nocapture`
+- `scripts/evaluate-global.sh` (deterministic JSON report generated with all five scale rows and WAN model inputs/results)
+- `cargo test` (workspace: 138 unit tests and all doc tests passed)
+- `scripts/verify-formal.sh` (6/6 harnesses successful; every cover property satisfied)
+- `scripts/live-test.sh` (three-node live test passed)
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.84`).
 
 Commit:
