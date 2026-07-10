@@ -31,9 +31,20 @@ Use three layers rather than trying to verify the whole node at once.
 2. Executable core: keep adding Kani proof harnesses for bounded Rust checks over core protocol/data-structure behavior. Prefer generic production transition functions that can be instantiated with small symbolic types; do not maintain proof-only shadow implementations.
 3. Runtime/concurrency: use Loom only if the node introduces shared-memory concurrency. The current design should prefer message passing, deterministic simulation, and live cluster tests.
 
+### Bounded One-Slot Protocol Model
+
+`quepaxa-sim` includes an exhaustive eight-transition state explorer over the production `Recorder` and simulator proposer transitions. It explores two concurrent proposed values, the two symmetry-distinct intersecting majorities in a three-recorder cluster, and representative healthy, minority-crash, and majority-crash states. Every reached state checks:
+
+- agreement: two decisions for the slot have the same value;
+- validity: every decision is one of the proposed values;
+- integrity: decisions belong to the modeled slot and each proposer records at most one decision;
+- higher-step catch-up: a lagging proposer can adopt recorder state beyond its next local step;
+- fault behavior: fast-path and phase-2 decisions are reachable, while majority loss is also exercised.
+
+The model is bounded evidence, not an unbounded mathematical proof. Message duplication, arbitrary delay/drop schedules, and restart behavior are expanded separately in the deterministic/property simulator layer.
+
 The next high-value checks are:
 
-- `quepaxa-sim`: two proposers that both decide in one slot decide the same value across a bounded delivery schedule.
 - `meerkat-log`: learned decisions apply in slot order and do not skip pending gaps.
 - `meerkat-kv`: request IDs make duplicate client writes idempotent.
 - `meerkat-node`: persistence replay preserves recorder state and applied command state across restart. This may stay as deterministic integration testing rather than Kani.

@@ -355,6 +355,128 @@ fn unanimous_first_with_priority<V: Clone + Ord>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeSet, VecDeque};
+
+    #[derive(Clone, Debug)]
+    struct OneSlotModel {
+        cluster: SimCluster<u8>,
+        proposers: [SimProposer<u8>; 2],
+        decisions: [Option<Decision<u8>>; 2],
+        depth: usize,
+    }
+
+    #[derive(Default)]
+    struct ModelCoverage {
+        agreement: bool,
+        fast_path: bool,
+        phase_two: bool,
+        catch_up: bool,
+        quorum_loss: bool,
+    }
+
+    fn model_key(state: &OneSlotModel) -> String {
+        format!(
+            "{:?}|{:?}|{:?}",
+            state.cluster, state.proposers, state.decisions
+        )
+    }
+
+    fn set_crash_mask(cluster: &mut SimCluster<u8>, mask: u8) {
+        for recorder in [1, 2, 3] {
+            cluster.recover(recorder);
+            if mask & (1 << (recorder - 1)) != 0 {
+                cluster.crash(recorder);
+            }
+        }
+    }
+
+    fn assert_model_invariants(state: &OneSlotModel, proposed: &[u8; 2]) {
+        for decision in state.decisions.iter().flatten() {
+            assert!(proposed.contains(&decision.value), "validity violated");
+            assert_eq!(decision.slot, 0, "integrity violated: wrong slot");
+        }
+        if let [Some(left), Some(right)] = &state.decisions {
+            assert_eq!(left.value, right.value, "agreement violated");
+        }
+    }
+
+    #[test]
+    fn bounded_one_slot_model_checks_safety_catch_up_and_faults() {
+        const MAX_DEPTH: usize = 8;
+        const PROPOSED: [u8; 2] = [0, 1];
+        // The two quorums represent the only safety-relevant relationship for
+        // three recorders: distinct majorities with one shared member. Crash
+        // masks represent healthy, one failed recorder, and lost majority.
+        const QUORUMS: [[NodeId; 2]; 2] = [[1, 2], [2, 3]];
+        const CRASH_MASKS: [u8; 3] = [0b000, 0b001, 0b011];
+
+        let cluster = SimCluster::new([1, 2, 3]);
+        let initial = OneSlotModel {
+            proposers: [
+                cluster.proposer(0, PROPOSED[0], ProposerConfig::new(1, Some(1))),
+                cluster.proposer(0, PROPOSED[1], ProposerConfig::new(2, Some(1))),
+            ],
+            cluster,
+            decisions: [None, None],
+            depth: 0,
+        };
+        let mut pending = VecDeque::from([initial]);
+        let mut visited = BTreeSet::new();
+        let mut coverage = ModelCoverage::default();
+
+        while let Some(state) = pending.pop_front() {
+            assert_model_invariants(&state, &PROPOSED);
+            if let [Some(left), Some(right)] = &state.decisions {
+                coverage.agreement |= left.value == right.value;
+            }
+            if state.depth == MAX_DEPTH || !visited.insert(model_key(&state)) {
+                continue;
+            }
+
+            for proposer_index in 0..state.proposers.len() {
+                if state.decisions[proposer_index].is_some() {
+                    continue;
+                }
+                for quorum in QUORUMS {
+                    for crash_mask in CRASH_MASKS {
+                        let mut next = state.clone();
+                        next.depth += 1;
+                        set_crash_mask(&mut next.cluster, crash_mask);
+                        let previous_step = next.proposers[proposer_index].step();
+                        let mut priorities = DeterministicPriorities::new(32);
+
+                        match next.proposers[proposer_index].drive(
+                            &mut next.cluster,
+                            &quorum,
+                            &mut priorities,
+                        ) {
+                            Ok(PhaseOutcome::Decided(decision)) => {
+                                coverage.fast_path |= decision.fast_path;
+                                coverage.phase_two |= !decision.fast_path;
+                                next.decisions[proposer_index] = Some(decision);
+                            }
+                            Ok(PhaseOutcome::Advanced { step, .. }) => {
+                                coverage.catch_up |= step > previous_step + 1;
+                            }
+                            Err(ProposeError::NotEnoughLiveRecorders { .. }) => {
+                                coverage.quorum_loss = true;
+                            }
+                            Err(ProposeError::StepLimitExceeded { .. }) => {}
+                            Err(error) => panic!("unexpected model transition error: {error:?}"),
+                        }
+                        assert_model_invariants(&next, &PROPOSED);
+                        pending.push_back(next);
+                    }
+                }
+            }
+        }
+
+        assert!(coverage.agreement, "no two-proposer decision was explored");
+        assert!(coverage.fast_path, "fast-path decision was not reachable");
+        assert!(coverage.phase_two, "phase-two decision was not reachable");
+        assert!(coverage.catch_up, "higher-step catch-up was not reachable");
+        assert!(coverage.quorum_loss, "majority crash was not explored");
+    }
 
     #[test]
     fn concurrent_proposers_decide_same_value_under_reordered_delivery() {

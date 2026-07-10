@@ -82,6 +82,34 @@ Commit:
 
 - Landed in the milestone commit containing this log entry.
 
+## 2026-07-10 - FV2: Bounded One-Slot Protocol Model
+
+Scope:
+
+- Added an exhaustive eight-transition model over the production recorder and simulator proposer transitions rather than a shadow protocol implementation.
+- Explored two concurrent values, distinct intersecting majorities, healthy delivery, minority loss, and majority loss.
+- Checked agreement, proposed-value validity, per-proposer/slot integrity, and every reached intermediate state.
+- Required reachable fast-path decisions, phase-2 decisions, higher-step catch-up, two-proposer agreement, and lost-quorum behavior so the bounded exploration cannot pass without exercising its target behaviors.
+- Documented the model scope, symmetry reductions, evidence, and bounded-proof limitation.
+
+Proof:
+
+- `cargo fmt --all`
+- `cargo fmt --check`
+- `cargo test -p quepaxa-sim bounded_one_slot_model_checks_safety_catch_up_and_faults -- --nocapture`
+- `cargo test` (workspace: 104 unit tests and all doc tests passed)
+- `scripts/verify-formal.sh` (all harnesses successful; every reported cover property satisfied)
+- `scripts/live-test.sh` (three-node live test passed)
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.86`).
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
 ## 2026-07-09 - P0: Production Target Ledger
 
 Scope:
