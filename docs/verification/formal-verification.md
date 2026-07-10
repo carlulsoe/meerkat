@@ -75,6 +75,12 @@ Quorum requests are concurrent and return after the first valid majority, droppi
 
 Unbounded protocol waiting does not mean unbounded detached work: losing hedged proposer tasks are aborted after a winner, and best-effort apply broadcasts have a 30-second task lifetime. Missing broadcasts are repaired by anti-entropy. Callers that require a business deadline must cancel externally and retry with the same retained request ID; cancellation is not interpreted as consensus failure.
 
+### Adaptive Leader Exploration
+
+The hedge optimizer divides local submissions into fixed eight-command epochs. Starting from configured leader/local/peer order, it rotates every replica through the first position for two complete epochs, then exploits the latency/failure score learned from successful and failed proposer attempts. The selected first proposer remains at zero delay for its epoch; later proposers retain the configured stagger.
+
+Leader selection affects the protocol rather than only client routing: the signed peer-local command carries a `priority_leader` nomination, and only the first scheduled proposer uses the reserved maximum priority in phase zero. All later hedges use OS-random non-reserved priorities. Tests require stable epoch leaders, two exploration epochs per replica, exploitation of the best measured replica, and fast-path control by the nominated leader. Schedules are local performance hints and may differ across frontends; QuePaxa safety permits concurrent maximum-priority attempts, while disagreement only reduces fast-path efficiency.
+
 ## Tool Notes
 
 - Kani is the best current fit for this repo's bounded Rust core checks. Keep harnesses small and avoid pulling async/networking code into Kani.

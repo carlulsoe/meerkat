@@ -42,6 +42,7 @@ const HIGHEST_PRIORITY: Priority = u64::MAX;
 const DECISION_BATCH_LIMIT: usize = 256;
 const CLIENT_BATCH_LIMIT: usize = 16;
 const CLIENT_BATCH_WINDOW: Duration = Duration::from_millis(10);
+const HEDGE_EPOCH_COMMANDS: u64 = 8;
 const BEST_EFFORT_APPLY_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_INTERVAL: Slot = 8;
 const RETAIN_APPLIED_SLOTS: u64 = 1024;
@@ -132,6 +133,7 @@ struct ClientBatcher {
 
 struct QueuedClientCommand {
     command: Command,
+    priority_leader: bool,
     reply: oneshot::Sender<ClientBatchResult>,
 }
 
@@ -163,6 +165,7 @@ struct HedgeAttemptSuccess {
 #[derive(Clone, Debug, Default)]
 struct HedgeObservations {
     peers: HashMap<NodeId, HedgePeerStats>,
+    schedule_uses: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -197,6 +200,8 @@ pub struct ClientCommand {
 struct PeerClientCommand {
     #[serde(default, skip_serializing_if = "is_zero")]
     cluster_generation: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    priority_leader: bool,
     #[serde(flatten)]
     request: ClientCommand,
 }
@@ -727,10 +732,11 @@ impl AppState {
         Ok(())
     }
 
-    async fn propose_client_command(
+    async fn propose_client_command_with_role(
         &self,
         request_id: RequestId,
         command: Command,
+        priority_leader: bool,
     ) -> Result<ClientResponse> {
         let command = Command::Request {
             id: request_id,
@@ -741,6 +747,7 @@ impl AppState {
             let mut batcher = self.client_batcher.lock().await;
             batcher.queue.push_back(QueuedClientCommand {
                 command,
+                priority_leader,
                 reply: sender,
             });
             let should_drive = !batcher.draining;
@@ -804,6 +811,7 @@ impl AppState {
             .iter()
             .map(|entry| entry.command.clone())
             .collect::<Vec<_>>();
+        let priority_leader = entries.iter().any(|entry| entry.priority_leader);
         let proposed = if commands.len() == 1 {
             commands[0].clone()
         } else {
@@ -814,7 +822,9 @@ impl AppState {
 
         loop {
             let slot = self.reserve_slot().await;
-            let decision = self.propose_slot(slot, proposed.clone()).await?;
+            let decision = self
+                .propose_slot(slot, proposed.clone(), priority_leader)
+                .await?;
             let result = self
                 .apply_and_broadcast(decision.slot, decision.value.clone())
                 .await?;
@@ -860,6 +870,7 @@ impl AppState {
 
         for (index, peer) in schedule.into_iter().enumerate() {
             let delay = scheduled_hedge_delay(config.hedge_delay, index);
+            let priority_leader = index == 0;
             let cancel_pending = Arc::clone(&cancel_pending);
             let request_id = request_id.clone();
             let command = command.clone();
@@ -872,7 +883,7 @@ impl AppState {
                         sleep_before_hedge(delay, &cancel_pending).await?;
                         let started = Instant::now();
                         state
-                            .propose_client_command(request_id, command)
+                            .propose_client_command_with_role(request_id, command, priority_leader)
                             .await
                             .map(|response| HedgeAttemptSuccess {
                                 peer_id,
@@ -901,6 +912,7 @@ impl AppState {
                                 signing_key: &signing_key,
                             },
                             config.cluster_generation,
+                            priority_leader,
                             request_id,
                             command,
                         )
@@ -943,7 +955,7 @@ impl AppState {
         self.hedge_observations
             .lock()
             .expect("hedge observations lock poisoned")
-            .order_peers(&config.peers, config.leader, config.id)
+            .next_order(&config.peers, config.leader, config.id)
     }
 
     fn record_hedge_success(&self, peer_id: NodeId, elapsed: Duration) {
@@ -967,13 +979,20 @@ impl AppState {
         slot
     }
 
-    async fn propose_slot(&self, slot: Slot, value: Command) -> Result<NetworkDecision> {
+    async fn propose_slot(
+        &self,
+        slot: Slot,
+        value: Command,
+        priority_leader: bool,
+    ) -> Result<NetworkDecision> {
         let mut step = FIRST_ROUND_STEP;
         let mut proposal = Proposal::new(HIGHEST_PRIORITY, self.config().id, value);
 
         loop {
             let phase = step % 4;
-            let replies = self.record_quorum(slot, step, &proposal).await?;
+            let replies = self
+                .record_quorum(slot, step, &proposal, priority_leader)
+                .await?;
 
             if replies.iter().all(|reply| reply.step == step) {
                 match phase {
@@ -1038,6 +1057,7 @@ impl AppState {
         slot: Slot,
         step: Step,
         proposal: &Proposal<Command>,
+        priority_leader: bool,
     ) -> Result<Vec<RecordReply<Command>>> {
         let config = self.config();
         let quorum = (config.peers.len() / 2) + 1;
@@ -1051,7 +1071,7 @@ impl AppState {
 
         for peer in &config.peers {
             let mut peer_proposal = proposal.clone();
-            if phase == 0 && (step > FIRST_ROUND_STEP || config.leader != Some(config.id)) {
+            if phase == 0 && (step > FIRST_ROUND_STEP || !priority_leader) {
                 peer_proposal.priority = random_non_leader_priority();
             }
 
@@ -1234,6 +1254,10 @@ fn ensure_cluster_generation(config: &NodeConfig, cluster_generation: u64) -> Re
 
 fn is_zero(value: &u64) -> bool {
     *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn collect_request_ids(command: &Command, retained: &mut HashSet<RequestId>) {
@@ -1650,6 +1674,22 @@ impl NodeState {
 }
 
 impl HedgeObservations {
+    fn next_order(&mut self, peers: &[Peer], leader: Option<NodeId>, local: NodeId) -> Vec<Peer> {
+        if peers.is_empty() {
+            return Vec::new();
+        }
+        let epoch = self.schedule_uses / HEDGE_EPOCH_COMMANDS;
+        self.schedule_uses = self.schedule_uses.saturating_add(1);
+        let exploration_epochs = (peers.len() as u64).saturating_mul(2);
+        if epoch < exploration_epochs {
+            let mut ordered = hedged_peer_order(peers, leader, local);
+            let leader_index = (epoch as usize) % ordered.len();
+            ordered.rotate_left(leader_index);
+            return ordered;
+        }
+        self.order_peers(peers, leader, local)
+    }
+
     fn record_success(&mut self, peer_id: NodeId, elapsed: Duration) {
         let stats = self.peers.entry(peer_id).or_default();
         let elapsed_micros = elapsed.as_micros().max(1);
@@ -2820,6 +2860,7 @@ async fn submit_local_command_to_peer(
     node: &str,
     auth: PeerRequestAuth<'_>,
     cluster_generation: u64,
+    priority_leader: bool,
     request_id: RequestId,
     command: Command,
 ) -> Result<ClientResponse> {
@@ -2831,6 +2872,7 @@ async fn submit_local_command_to_peer(
         auth,
         &PeerClientCommand {
             cluster_generation,
+            priority_leader,
             request: ClientCommand {
                 request_id,
                 command,
@@ -3302,7 +3344,11 @@ async fn command_local(
     ensure_cluster_generation(&config, request.cluster_generation).map_err(AppError::conflict)?;
     Ok(Json(
         state
-            .propose_client_command(request.request.request_id, request.request.command)
+            .propose_client_command_with_role(
+                request.request.request_id,
+                request.request.command,
+                request.priority_leader,
+            )
             .await?,
     ))
 }
@@ -3766,7 +3812,11 @@ mod tests {
 
     fn queued_client_command(command: Command) -> QueuedClientCommand {
         let (reply, _receiver) = oneshot::channel();
-        QueuedClientCommand { command, reply }
+        QueuedClientCommand {
+            command,
+            priority_leader: false,
+            reply,
+        }
     }
 
     fn two_peer_state() -> AppState {
@@ -5054,6 +5104,95 @@ mod tests {
     }
 
     #[test]
+    fn hedge_epochs_explore_every_leader_twice_before_exploiting() {
+        let peers = vec![
+            Peer {
+                id: 1,
+                url: "http://127.0.0.1:1".into(),
+            },
+            Peer {
+                id: 2,
+                url: "http://127.0.0.1:2".into(),
+            },
+            Peer {
+                id: 3,
+                url: "http://127.0.0.1:3".into(),
+            },
+        ];
+        let mut observations = HedgeObservations::default();
+        let mut epoch_leaders = Vec::new();
+
+        for epoch in 0..(peers.len() * 2) {
+            for command in 0..HEDGE_EPOCH_COMMANDS {
+                let order = observations.next_order(&peers, Some(1), 2);
+                assert_eq!(order[0].id, (epoch % peers.len()) as u64 + 1);
+                if command == 0 {
+                    epoch_leaders.push(order[0].id);
+                }
+            }
+        }
+
+        assert_eq!(epoch_leaders, vec![1, 2, 3, 1, 2, 3]);
+    }
+
+    #[test]
+    fn hedge_epochs_exploit_the_best_observed_leader_after_exploration() {
+        let peers = vec![
+            Peer {
+                id: 1,
+                url: "http://127.0.0.1:1".into(),
+            },
+            Peer {
+                id: 2,
+                url: "http://127.0.0.1:2".into(),
+            },
+            Peer {
+                id: 3,
+                url: "http://127.0.0.1:3".into(),
+            },
+        ];
+        let mut observations = HedgeObservations::default();
+        observations.record_success(1, Duration::from_millis(40));
+        observations.record_success(2, Duration::from_millis(4));
+        observations.record_success(3, Duration::from_millis(20));
+        for _ in 0..(peers.len() as u64 * 2 * HEDGE_EPOCH_COMMANDS) {
+            observations.next_order(&peers, Some(1), 2);
+        }
+
+        let exploited = observations.next_order(&peers, Some(1), 2);
+
+        assert_eq!(exploited[0].id, 2);
+    }
+
+    #[tokio::test]
+    async fn nominated_epoch_leader_controls_fast_path_priority() {
+        let state = single_peer_state();
+        let non_leader = state
+            .propose_slot(
+                0,
+                Command::Get {
+                    key: "non-leader".into(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let leader = state
+            .propose_slot(
+                1,
+                Command::Get {
+                    key: "leader".into(),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+
+        assert!(!non_leader.fast_path);
+        assert!(leader.fast_path);
+    }
+
+    #[test]
     fn apply_decision_returns_requested_slot_result_when_draining_buffered_slots() {
         let mut state = empty_node_state();
 
@@ -5198,21 +5337,23 @@ mod tests {
     async fn client_get_is_a_replicated_read_after_prior_write() {
         let state = single_peer_state();
         let written = state
-            .propose_client_command(
+            .propose_client_command_with_role(
                 RequestId("write".into()),
                 Command::Put {
                     key: "linearizable".into(),
                     value: "visible".into(),
                 },
+                true,
             )
             .await
             .unwrap();
         let read = state
-            .propose_client_command(
+            .propose_client_command_with_role(
                 RequestId("read".into()),
                 Command::Get {
                     key: "linearizable".into(),
                 },
+                true,
             )
             .await
             .unwrap();
@@ -5249,6 +5390,7 @@ mod tests {
                     key: "local".into(),
                     value: "value".into(),
                 },
+                true,
             ),
         )
         .await
@@ -5281,12 +5423,13 @@ mod tests {
 
         let response = tokio::time::timeout(
             Duration::from_secs(2),
-            state.propose_client_command(
+            state.propose_client_command_with_role(
                 RequestId("after-contention".into()),
                 Command::Put {
                     key: "eventual".into(),
                     value: "success".into(),
                 },
+                true,
             ),
         )
         .await
@@ -5346,7 +5489,7 @@ mod tests {
             tokio::spawn(async move {
                 barrier.wait().await;
                 state
-                    .propose_client_command(request_id, Command::Put { key, value })
+                    .propose_client_command_with_role(request_id, Command::Put { key, value }, true)
                     .await
                     .unwrap()
             })
@@ -5801,6 +5944,7 @@ mod tests {
                     key: "majority".into(),
                     value: "available".into(),
                 },
+                true,
             ),
         )
         .await

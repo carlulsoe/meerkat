@@ -67,6 +67,7 @@ Proof:
 
 - `cargo fmt --all`
 - `cargo fmt --check`
+- `cargo fmt --check`
 - `cargo test -p meerkat-kv -p quepaxa-core -p quepaxa-sim`
 - `cargo test` (workspace: 103 unit tests and all doc tests passed)
 - `scripts/live-test.sh` (three-node live test passed)
@@ -228,6 +229,36 @@ Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.86`).
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-10 - FV7a: Epoch-Based Adaptive Leader Exploration
+
+Scope:
+
+- Added fixed eight-command hedge epochs and rotated every configured replica through two complete exploration epochs before exploitation.
+- Preserved configured leader/local/peer ordering as the exploration baseline.
+- Reused measured proposer latency and failure penalties to select the first proposer after exploration.
+- Added a signed `priority_leader` nomination to peer-local command activation so the first scheduled proposer receives the reserved phase-zero fast-path priority.
+- Propagated leader nomination through local batching; any batch containing a nominated activation is proposed with leader priority.
+- Added tests for stable epochs, two rotations per replica, post-exploration exploitation, and nominated-leader fast-path control.
+- Documented that locally learned schedules may differ without affecting safety and that disagreement costs only fast-path efficiency.
+
+Proof:
+
+- `cargo fmt --all`
+- `cargo test -p meerkat-node hedge_epochs -- --nocapture` (2 tests passed)
+- `cargo test -p meerkat-node nominated_epoch_leader_controls_fast_path_priority -- --nocapture`
+- `cargo test` (workspace: 119 unit tests and all doc tests passed)
+- `scripts/verify-formal.sh` (all harnesses successful; every reported cover property satisfied)
+- `scripts/live-test.sh` (three-node live test passed)
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.84`).
 
 Commit:
 
