@@ -56,10 +56,10 @@ use meerkat_log::ReplicatedLog;
 use quepaxa_core::{NodeId, ProposeError};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct RequestId(pub String);
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum Command {
     Request {
         id: RequestId,
@@ -103,7 +103,7 @@ pub enum Command {
     },
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum TxnCommand {
     Put {
         key: String,
@@ -121,7 +121,7 @@ pub enum TxnCommand {
     },
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum CommandResult {
     Batch(Vec<CommandResult>),
     Transaction {
@@ -151,19 +151,29 @@ pub enum CommandResult {
     Pending {
         slot: u64,
     },
+    RequestMismatch {
+        id: RequestId,
+    },
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct Lease {
     pub holder: String,
     pub epoch: u64,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct LeaseGuard {
     pub name: String,
     pub holder: String,
     pub epoch: u64,
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(not(kani), derive(Deserialize, Eq, PartialEq, Serialize))]
+struct RequestRecord {
+    command: Command,
+    result: CommandResult,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -171,7 +181,7 @@ pub struct LeaseGuard {
 pub struct KvState {
     values: HashMap<String, String>,
     leases: HashMap<String, Lease>,
-    request_results: HashMap<RequestId, CommandResult>,
+    request_results: HashMap<RequestId, RequestRecord>,
 }
 
 impl KvState {
@@ -182,11 +192,21 @@ impl KvState {
     pub fn apply(&mut self, command: Command) -> CommandResult {
         match command {
             Command::Request { id, command } => {
-                if let Some(result) = self.request_results.get(&id) {
-                    return result.clone();
+                if let Some(record) = self.request_results.get(&id) {
+                    if record.command == *command {
+                        return record.result.clone();
+                    }
+                    return CommandResult::RequestMismatch { id };
                 }
-                let result = self.apply(*command);
-                self.request_results.insert(id, result.clone());
+                let command = *command;
+                let result = self.apply(command.clone());
+                self.request_results.insert(
+                    id,
+                    RequestRecord {
+                        command,
+                        result: result.clone(),
+                    },
+                );
                 result
             }
             Command::Batch { commands } => CommandResult::Batch(
@@ -247,6 +267,12 @@ impl KvState {
             },
             Command::PutIfLease { key, value, lease } => self.apply_put_if_lease(key, value, lease),
         }
+    }
+
+    #[cfg(not(kani))]
+    pub fn retain_request_ids(&mut self, retained: &std::collections::HashSet<RequestId>) {
+        self.request_results
+            .retain(|request_id, _| retained.contains(request_id));
     }
 
     fn apply_transaction(&mut self, commands: Vec<TxnCommand>) -> CommandResult {
@@ -313,6 +339,7 @@ fn is_failed_transaction_result(result: &CommandResult) -> bool {
     matches!(
         result,
         CommandResult::CompareAndSwap { applied: false, .. }
+            | CommandResult::RequestMismatch { .. }
             | CommandResult::LeaseConflict { .. }
             | CommandResult::LeaseNotHeld
             | CommandResult::LeaseWrite { written: false, .. }
@@ -859,22 +886,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn duplicate_request_id_with_different_command_is_rejected() {
+        let mut state = KvState::default();
+        let id = RequestId("client-a:serial-mismatch".into());
+        let first = Command::Request {
+            id: id.clone(),
+            command: Box::new(Command::Put {
+                key: "alpha".into(),
+                value: "first".into(),
+            }),
+        };
+        let second = Command::Request {
+            id: id.clone(),
+            command: Box::new(Command::Put {
+                key: "alpha".into(),
+                value: "second".into(),
+            }),
+        };
+
+        assert_eq!(state.apply(first), CommandResult::Written);
+        assert_eq!(state.apply(second), CommandResult::RequestMismatch { id });
+        assert_eq!(state.stale_value("alpha"), Some("first"));
+    }
+
     #[derive(Clone, Debug, Default)]
     struct SerialModel {
         values: StdHashMap<String, String>,
         leases: StdHashMap<String, Lease>,
-        request_results: StdHashMap<RequestId, CommandResult>,
+        request_results: StdHashMap<RequestId, RequestRecord>,
     }
 
     impl SerialModel {
         fn apply(&mut self, command: Command) -> CommandResult {
             match command {
                 Command::Request { id, command } => {
-                    if let Some(result) = self.request_results.get(&id) {
-                        return result.clone();
+                    if let Some(record) = self.request_results.get(&id) {
+                        if record.command == *command {
+                            return record.result.clone();
+                        }
+                        return CommandResult::RequestMismatch { id };
                     }
-                    let result = self.apply(*command);
-                    self.request_results.insert(id, result.clone());
+                    let command = *command;
+                    let result = self.apply(command.clone());
+                    self.request_results.insert(
+                        id,
+                        RequestRecord {
+                            command,
+                            result: result.clone(),
+                        },
+                    );
                     result
                 }
                 Command::Batch { commands } => CommandResult::Batch(

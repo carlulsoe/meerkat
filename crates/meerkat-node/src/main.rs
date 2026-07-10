@@ -10,7 +10,7 @@ use meerkat_node::{
     backup_node_data, fetch_cluster_status_with_tls, fetch_health_with_tls, fetch_metrics_with_tls,
     fetch_readiness_with_tls, force_remote_snapshot_with_tls, load_cluster_manifest, parse_peer,
     read_cluster_manifest, read_stale_with_tls, reload_cluster_with_tls, restore_node_data, serve,
-    submit_to_any_with_tls, write_cluster_manifest, ClusterMember, NodeConfig, NodeTlsConfig,
+    submit_to_any_with_tls, update_cluster_manifest, ClusterMember, NodeConfig, NodeTlsConfig,
     OutboundTlsConfig, Placement, DEFAULT_CATCH_UP_INTERVAL_MS, DEFAULT_MAX_CLIENT_REQUEST_BYTES,
     DEFAULT_MAX_PEER_REQUEST_BYTES,
 };
@@ -557,13 +557,13 @@ async fn main() -> Result<()> {
             region,
             zone,
         } => {
-            let mut manifest = read_cluster_manifest(&cluster_config)?;
-            manifest.add_member(ClusterMember {
-                id,
-                url,
-                placement: placement_from_args(region, zone),
+            let manifest = update_cluster_manifest(&cluster_config, |manifest| {
+                manifest.add_member(ClusterMember {
+                    id,
+                    url,
+                    placement: placement_from_args(region, zone),
+                })
             })?;
-            write_cluster_manifest(&cluster_config, &manifest)?;
             println!("{}", serde_json::to_string_pretty(&manifest)?);
             Ok(())
         }
@@ -572,9 +572,9 @@ async fn main() -> Result<()> {
             id,
             leader,
         } => {
-            let mut manifest = read_cluster_manifest(&cluster_config)?;
-            manifest.remove_member(id, leader)?;
-            write_cluster_manifest(&cluster_config, &manifest)?;
+            let manifest = update_cluster_manifest(&cluster_config, |manifest| {
+                manifest.remove_member(id, leader)
+            })?;
             println!("{}", serde_json::to_string_pretty(&manifest)?);
             Ok(())
         }
@@ -582,9 +582,8 @@ async fn main() -> Result<()> {
             cluster_config,
             leader,
         } => {
-            let mut manifest = read_cluster_manifest(&cluster_config)?;
-            manifest.set_leader(leader)?;
-            write_cluster_manifest(&cluster_config, &manifest)?;
+            let manifest =
+                update_cluster_manifest(&cluster_config, |manifest| manifest.set_leader(leader))?;
             println!("{}", serde_json::to_string_pretty(&manifest)?);
             Ok(())
         }

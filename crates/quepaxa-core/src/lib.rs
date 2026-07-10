@@ -113,13 +113,17 @@ impl<V> Proposal<V> {
     }
 }
 
-impl<V: Eq> Ord for Proposal<V> {
+impl<V: Ord> Ord for Proposal<V> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.priority, self.proposer).cmp(&(other.priority, other.proposer))
+        (self.priority, self.proposer, &self.value).cmp(&(
+            other.priority,
+            other.proposer,
+            &other.value,
+        ))
     }
 }
 
-impl<V: Eq> PartialOrd for Proposal<V> {
+impl<V: Ord> PartialOrd for Proposal<V> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
@@ -152,7 +156,7 @@ impl<V: Clone + Eq> Default for IntervalSummaryRegister<V> {
     }
 }
 
-impl<V: Clone + Eq> IntervalSummaryRegister<V> {
+impl<V: Clone + Ord> IntervalSummaryRegister<V> {
     pub fn record(
         &mut self,
         step: Step,
@@ -188,7 +192,7 @@ pub struct Recorder<V> {
     slots: HashMap<Slot, IntervalSummaryRegister<V>>,
 }
 
-impl<V: Clone + Eq> Recorder<V> {
+impl<V: Clone + Ord> Recorder<V> {
     pub fn new(id: NodeId) -> Self {
         Self {
             id,
@@ -324,10 +328,16 @@ pub struct Cluster<V> {
     crashed: HashSet<NodeId>,
 }
 
-impl<V: Clone + Debug + Eq> Cluster<V> {
+impl<V: Clone + Debug + Ord> Cluster<V> {
     pub fn new(ids: impl IntoIterator<Item = NodeId>) -> Self {
+        let mut seen = HashSet::new();
+        let recorders = ids
+            .into_iter()
+            .filter(|id| seen.insert(*id))
+            .map(Recorder::new)
+            .collect();
         Self {
-            recorders: ids.into_iter().map(Recorder::new).collect(),
+            recorders,
             crashed: HashSet::new(),
         }
     }
@@ -460,21 +470,21 @@ impl<V: Clone + Debug + Eq> Cluster<V> {
     }
 }
 
-fn best_first<V: Clone + Eq>(replies: &[RecordReply<V>]) -> Option<Proposal<V>> {
+fn best_first<V: Clone + Ord>(replies: &[RecordReply<V>]) -> Option<Proposal<V>> {
     replies
         .iter()
         .filter_map(|reply| reply.first_current.clone())
         .max()
 }
 
-fn best_prior<V: Clone + Eq>(replies: &[RecordReply<V>]) -> Option<Proposal<V>> {
+fn best_prior<V: Clone + Ord>(replies: &[RecordReply<V>]) -> Option<Proposal<V>> {
     replies
         .iter()
         .filter_map(|reply| reply.aggregate_prior.clone())
         .max()
 }
 
-fn phase_two_decision<V: Clone + Eq>(
+fn phase_two_decision<V: Clone + Ord>(
     slot: Slot,
     step: Step,
     proposal: &Proposal<V>,
@@ -514,7 +524,7 @@ fn catch_up_to_higher_step<V: Clone>(
     Ok(Some((step, proposal)))
 }
 
-fn unanimous_first_with_priority<V: Clone + Eq>(
+fn unanimous_first_with_priority<V: Clone + Ord>(
     replies: &[RecordReply<V>],
     priority: Priority,
 ) -> Option<Proposal<V>> {
@@ -532,7 +542,7 @@ fn unanimous_first_with_priority<V: Clone + Eq>(
     }
 }
 
-fn max_proposal<V: Eq>(
+fn max_proposal<V: Ord>(
     left: Option<Proposal<V>>,
     right: Option<Proposal<V>>,
 ) -> Option<Proposal<V>> {
@@ -638,6 +648,22 @@ mod tests {
             .unwrap();
 
         assert_eq!(decision.value, "value-d");
+    }
+
+    #[test]
+    fn duplicate_recorder_ids_are_not_counted_as_independent_quorum_members() {
+        let cluster = Cluster::<&str>::new([1, 1, 2, 3]);
+
+        assert_eq!(cluster.len(), 3);
+        assert_eq!(cluster.quorum(), 2);
+    }
+
+    #[test]
+    fn proposal_ordering_distinguishes_same_proposer_priority_different_values() {
+        let left = Proposal::new(7, 1, "left");
+        let right = Proposal::new(7, 1, "right");
+
+        assert_ne!(left.cmp(&right), std::cmp::Ordering::Equal);
     }
 
     #[test]

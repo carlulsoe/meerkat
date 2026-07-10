@@ -2,7 +2,7 @@ use quepaxa_core::{
     Cluster, Decision, NodeId, ProposeError, ProposerConfig, RandomPriorities, Slot,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct LogEntry<C> {
     pub command: C,
 }
@@ -14,7 +14,7 @@ pub struct ReplicatedLog<C> {
     leader: Option<NodeId>,
 }
 
-impl<C: Clone + std::fmt::Debug + Eq> ReplicatedLog<C> {
+impl<C: Clone + std::fmt::Debug + Ord> ReplicatedLog<C> {
     pub fn new(recorders: impl IntoIterator<Item = NodeId>, leader: Option<NodeId>) -> Self {
         Self {
             cluster: Cluster::new(recorders),

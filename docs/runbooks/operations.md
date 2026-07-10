@@ -44,7 +44,7 @@ This runbook describes the operational path supported by the current implementat
 6. Stop removed nodes after the retained members have reloaded.
 7. Run `cluster-doctor --cluster-config <path>` and confirm every member reports the current generation.
 
-Runtime reloads reject older manifest generations, reject new active remote members unless their verifier key material was already configured, and reject member-set jumps whose old/new majorities can be disjoint. This supports controlled add/remove workflows from a manifest, but it is still an operator-coordinated step; consensus-level membership epochs and joint/rolling reconfiguration remain open production hardening work.
+Runtime reloads reject older manifest generations, reject new active remote members unless their verifier key material was already configured, and reject member-set jumps whose old/new majorities can be disjoint. Peer-only replication RPCs carry the sender's active generation and receivers reject stale/future generation traffic. This supports generation-fenced add/remove workflows from a manifest, but the rollout sequence is still operator-coordinated.
 
 ## Signing Key Rotation
 

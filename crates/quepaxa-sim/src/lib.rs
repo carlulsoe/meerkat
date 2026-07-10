@@ -123,7 +123,7 @@ pub struct SimCluster<V> {
     quorum: usize,
 }
 
-impl<V: Clone + Debug + Eq> SimCluster<V> {
+impl<V: Clone + Debug + Ord> SimCluster<V> {
     pub fn new(ids: impl IntoIterator<Item = NodeId>) -> Self {
         let recorders = ids
             .into_iter()
@@ -184,7 +184,7 @@ pub struct SimProposer<V> {
     config: ProposerConfig,
 }
 
-impl<V: Clone + Debug + Eq> SimProposer<V> {
+impl<V: Clone + Debug + Ord> SimProposer<V> {
     pub fn step(&self) -> Step {
         self.step
     }
@@ -300,7 +300,7 @@ impl<V: Clone + Debug + Eq> SimProposer<V> {
     }
 }
 
-pub fn drive_until_decided<V: Clone + Debug + Eq>(
+pub fn drive_until_decided<V: Clone + Debug + Ord>(
     proposer: &mut SimProposer<V>,
     cluster: &mut SimCluster<V>,
     delivery_order: &[NodeId],
@@ -320,21 +320,21 @@ pub fn drive_until_decided<V: Clone + Debug + Eq>(
     })
 }
 
-fn best_first<V: Clone + Eq>(replies: &[RecordReply<V>]) -> Option<Proposal<V>> {
+fn best_first<V: Clone + Ord>(replies: &[RecordReply<V>]) -> Option<Proposal<V>> {
     replies
         .iter()
         .filter_map(|reply| reply.first_current.clone())
         .max()
 }
 
-fn best_prior<V: Clone + Eq>(replies: &[RecordReply<V>]) -> Option<Proposal<V>> {
+fn best_prior<V: Clone + Ord>(replies: &[RecordReply<V>]) -> Option<Proposal<V>> {
     replies
         .iter()
         .filter_map(|reply| reply.aggregate_prior.clone())
         .max()
 }
 
-fn unanimous_first_with_priority<V: Clone + Eq>(
+fn unanimous_first_with_priority<V: Clone + Ord>(
     replies: &[RecordReply<V>],
     priority: u64,
 ) -> Option<Proposal<V>> {

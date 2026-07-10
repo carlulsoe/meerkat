@@ -6,12 +6,12 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::{Path as FsPath, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post, MethodRouter};
@@ -45,11 +45,13 @@ const CATCH_UP_BATCH_LIMIT: usize = 1024;
 const CLIENT_BATCH_LIMIT: usize = 16;
 const CLIENT_BATCH_WINDOW: Duration = Duration::from_millis(10);
 const SNAPSHOT_INTERVAL: Slot = 8;
+const RETAIN_APPLIED_SLOTS: u64 = 1024;
 const PEER_SIGNATURE_WINDOW: Duration = Duration::from_secs(5 * 60);
 const PEER_REQUEST_HEADROOM_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_CLIENT_REQUEST_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_MAX_PEER_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_CATCH_UP_INTERVAL_MS: u64 = 1_000;
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Peer {
@@ -179,9 +181,25 @@ pub struct RecordRequest {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct PeerRecordRequest {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    cluster_generation: u64,
+    #[serde(flatten)]
+    request: RecordRequest,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ClientCommand {
     pub request_id: RequestId,
     pub command: Command,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct PeerClientCommand {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    cluster_generation: u64,
+    #[serde(flatten)]
+    request: ClientCommand,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -199,10 +217,28 @@ pub struct ApplyRequest {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct PeerApplyRequest {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    cluster_generation: u64,
+    #[serde(flatten)]
+    request: ApplyRequest,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DecisionBatch {
+    #[serde(default)]
+    pub cluster_generation: u64,
     pub from: Slot,
     pub next_apply: Slot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<NodeSnapshot>,
     pub decisions: Vec<ApplyRequest>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct DecisionQuery {
+    #[serde(default)]
+    cluster_generation: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -283,7 +319,7 @@ pub struct ClusterMemberStatus {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct NodeSnapshot {
+pub struct NodeSnapshot {
     next_apply: Slot,
     next_propose: Slot,
     kv: KvState,
@@ -575,8 +611,9 @@ impl AppState {
     }
 
     async fn decisions_since(&self, from: Slot) -> DecisionBatch {
+        let config = self.config();
         let state = self.inner.lock().await;
-        state.decisions_since(from, DECISION_BATCH_LIMIT)
+        state.decisions_since(from, DECISION_BATCH_LIMIT, config.cluster_generation)
     }
 
     async fn catch_up_from_peers(&self) -> Result<()> {
@@ -625,24 +662,42 @@ impl AppState {
             let token = config.cluster_token.clone();
             let sender = config.id;
             let signing_key = config.node_signing_key.clone();
+            let cluster_generation = config.cluster_generation;
             let peer = peer.clone();
             pending.push(async move {
-                fetch_decisions_from_peer(&client, &peer.url, &token, sender, &signing_key, from)
-                    .await
-                    .map(|batch| (peer.id, batch))
+                fetch_decisions_from_peer(
+                    &client,
+                    &peer.url,
+                    &token,
+                    sender,
+                    &signing_key,
+                    cluster_generation,
+                    from,
+                )
+                .await
+                .map(|batch| (peer.id, batch))
             });
         }
 
         let mut merged = BTreeMap::new();
+        let mut snapshot = None;
         let mut successful_responses = 0;
         while let Some(result) = pending.next().await {
             let (_peer_id, batch) = match result {
-                Ok(batch) => {
-                    successful_responses += 1;
-                    batch
-                }
+                Ok(batch) => batch,
                 Err(_) => continue,
             };
+            if ensure_cluster_generation(&config, batch.cluster_generation).is_err() {
+                continue;
+            }
+            successful_responses += 1;
+            if let Some(peer_snapshot) = batch.snapshot {
+                if snapshot.as_ref().is_none_or(|snapshot: &NodeSnapshot| {
+                    peer_snapshot.next_apply > snapshot.next_apply
+                }) {
+                    snapshot = Some(peer_snapshot);
+                }
+            }
             for decision in batch.decisions {
                 if let Some(existing) = merged.insert(decision.slot, decision.command.clone()) {
                     if existing != decision.command {
@@ -655,12 +710,18 @@ impl AppState {
             }
         }
 
-        if merged.is_empty() {
+        if merged.is_empty() && snapshot.is_none() {
             return Ok(());
         }
 
         let mut state = self.inner.lock().await;
+        if let Some(snapshot) = snapshot {
+            state.install_snapshot(snapshot)?;
+        }
         for (slot, command) in merged {
+            if slot < state.next_apply {
+                continue;
+            }
             state.apply_decision(slot, command)?;
         }
 
@@ -844,6 +905,7 @@ impl AppState {
                             &token,
                             sender,
                             &signing_key,
+                            config.cluster_generation,
                             request_id,
                             command,
                         )
@@ -1017,6 +1079,10 @@ impl AppState {
                 let sender = config.id;
                 let signing_key = config.node_signing_key.clone();
                 pending.push(Box::pin(async move {
+                    let request = PeerRecordRequest {
+                        cluster_generation: config.cluster_generation,
+                        request,
+                    };
                     let response = signed_json_request(
                         &client,
                         reqwest::Method::POST,
@@ -1083,20 +1149,31 @@ impl AppState {
         let config = self.config();
 
         for peer in config.peers.iter().filter(|peer| peer.id != config.id) {
-            let response = signed_json_request(
-                &self.client,
-                reqwest::Method::POST,
-                &peer.url,
-                "/apply",
-                &config.cluster_token,
-                config.id,
-                &config.node_signing_key,
-                &request,
-            )
-            .await;
-            if let Ok(response) = response {
-                let _ = response.error_for_status();
-            }
+            let request = PeerApplyRequest {
+                cluster_generation: config.cluster_generation,
+                request: request.clone(),
+            };
+            let client = self.client.clone();
+            let url = peer.url.clone();
+            let token = config.cluster_token.clone();
+            let sender = config.id;
+            let signing_key = config.node_signing_key.clone();
+            tokio::spawn(async move {
+                let response = signed_json_request(
+                    &client,
+                    reqwest::Method::POST,
+                    &url,
+                    "/apply",
+                    &token,
+                    sender,
+                    &signing_key,
+                    &request,
+                )
+                .await;
+                if let Ok(response) = response {
+                    let _ = response.error_for_status();
+                }
+            });
         }
 
         if matches!(result, CommandResult::Pending { .. }) {
@@ -1135,6 +1212,23 @@ where
 
 fn quorum_size(peer_count: usize) -> usize {
     peer_count / 2 + 1
+}
+
+fn ensure_cluster_generation(config: &NodeConfig, cluster_generation: u64) -> Result<()> {
+    if cluster_generation == 0 && config.cluster_generation == 0 {
+        return Ok(());
+    }
+    if cluster_generation != config.cluster_generation {
+        bail!(
+            "peer request generation {cluster_generation} does not match active generation {}",
+            config.cluster_generation
+        );
+    }
+    Ok(())
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 fn client_batch_take(queue: &VecDeque<QueuedClientCommand>, config: &NodeConfig) -> usize {
@@ -1176,9 +1270,17 @@ fn peer_command_request_bytes(command: &Command, config: &NodeConfig) -> Result<
         step: STEP_LIMIT,
         proposal: Proposal::new(HIGHEST_PRIORITY, config.id, command.clone()),
     };
+    let record = PeerRecordRequest {
+        cluster_generation: config.cluster_generation,
+        request: record,
+    };
     let apply = ApplyRequest {
         slot: Slot::MAX,
         command: command.clone(),
+    };
+    let apply = PeerApplyRequest {
+        cluster_generation: config.cluster_generation,
+        request: apply,
     };
 
     let record_len = serde_json::to_vec(&record)
@@ -1191,8 +1293,10 @@ fn peer_command_request_bytes(command: &Command, config: &NodeConfig) -> Result<
 }
 
 impl NodeState {
-    fn decisions_since(&self, from: Slot, limit: usize) -> DecisionBatch {
+    fn decisions_since(&self, from: Slot, limit: usize, cluster_generation: u64) -> DecisionBatch {
         let mut decisions = BTreeMap::new();
+        let retained_floor = self.retained_decision_floor();
+        let snapshot = (from < retained_floor).then(|| self.snapshot_record());
         for (slot, command) in self.applied_commands.range(from..) {
             decisions.insert(
                 *slot,
@@ -1221,15 +1325,79 @@ impl NodeState {
         }
 
         DecisionBatch {
+            cluster_generation,
             from,
             next_apply: self.next_apply,
+            snapshot,
             decisions: decisions.into_values().collect(),
         }
     }
 
+    fn retained_decision_floor(&self) -> Slot {
+        self.applied_commands
+            .first_key_value()
+            .map(|(slot, _)| *slot)
+            .unwrap_or(self.next_apply)
+    }
+
+    fn snapshot_record(&self) -> NodeSnapshot {
+        NodeSnapshot {
+            next_apply: self.next_apply,
+            next_propose: self.next_propose,
+            kv: self.kv.clone(),
+            decided: self.decided.clone(),
+            applied_commands: self.applied_commands.clone(),
+            applied_results: self.applied_results.clone(),
+        }
+    }
+
+    fn install_snapshot(&mut self, snapshot: NodeSnapshot) -> Result<()> {
+        if snapshot.next_apply <= self.next_apply {
+            return Ok(());
+        }
+        let future_decisions = self
+            .decided
+            .range(snapshot.next_apply..)
+            .map(|(slot, command)| (*slot, command.clone()))
+            .collect::<Vec<_>>();
+        self.kv = snapshot.kv;
+        self.decided = snapshot.decided;
+        self.applied_commands = snapshot.applied_commands;
+        self.applied_results = snapshot.applied_results;
+        self.next_apply = snapshot.next_apply;
+        self.next_propose = snapshot.next_propose.max(snapshot.next_apply);
+        for (slot, command) in future_decisions {
+            if let Some(existing) = self.decided.get(&slot) {
+                if existing != &command {
+                    bail!("conflicting future decision while installing snapshot for slot {slot}");
+                }
+            } else {
+                self.decided.insert(slot, command);
+            }
+        }
+        self.last_snapshot_next_apply = snapshot.next_apply;
+        self.persisted_slots = self
+            .applied_commands
+            .keys()
+            .chain(self.decided.keys())
+            .copied()
+            .collect();
+        self.prune_retained_history();
+        self.persist_snapshot()?;
+        Ok(())
+    }
+
     fn apply_decision(&mut self, slot: Slot, command: Command) -> Result<CommandResult> {
+        if let Some(existing) = self.applied_commands.get(&slot) {
+            if existing != &command {
+                bail!("conflicting decision for already-applied slot {slot}");
+            }
+        }
         if let Some(result) = self.applied_results.get(&slot) {
             return Ok(result.clone());
+        }
+        if slot < self.next_apply {
+            bail!("slot {slot} is already applied but its result has been pruned");
         }
 
         if let Some(existing) = self.decided.get(&slot) {
@@ -1257,8 +1425,15 @@ impl NodeState {
         }
 
         self.next_propose = self.next_propose.max(self.next_apply);
+        self.prune_retained_history();
         self.persist_snapshot_if_due()?;
         Ok(requested_result.unwrap_or(CommandResult::Pending { slot }))
+    }
+
+    fn prune_retained_history(&mut self) {
+        let retain_from = self.next_apply.saturating_sub(RETAIN_APPLIED_SLOTS);
+        self.applied_commands.retain(|slot, _| *slot >= retain_from);
+        self.applied_results.retain(|slot, _| *slot >= retain_from);
     }
 
     fn persist_snapshot_if_due(&mut self) -> Result<()> {
@@ -1276,14 +1451,7 @@ impl NodeState {
         let Some(path) = &self.snapshot_path else {
             return Ok(());
         };
-        let snapshot = NodeSnapshot {
-            next_apply: self.next_apply,
-            next_propose: self.next_propose,
-            kv: self.kv.clone(),
-            decided: self.decided.clone(),
-            applied_commands: self.applied_commands.clone(),
-            applied_results: self.applied_results.clone(),
-        };
+        let snapshot = self.snapshot_record();
         let temp_path = path.with_extension("json.tmp");
         {
             let mut file = OpenOptions::new()
@@ -1564,6 +1732,7 @@ fn load_node_state(id: NodeId, data_dir: Option<&FsPath>) -> Result<NodeState> {
     let record_log_path = data_dir.map(|dir| dir.join(format!("node-{id}-records.jsonl")));
     if let Some(dir) = data_dir {
         fs::create_dir_all(dir).with_context(|| format!("create data dir {}", dir.display()))?;
+        recover_interrupted_restore(id, dir)?;
     }
 
     let mut state = NodeState {
@@ -1811,7 +1980,7 @@ fn sync_file(path: &FsPath) -> Result<()> {
 }
 
 fn copy_atomic(source: &FsPath, dest: &FsPath) -> Result<()> {
-    let temp = dest.with_extension("tmp");
+    let temp = unique_temp_path(dest, "tmp")?;
     fs::copy(source, &temp)
         .with_context(|| format!("copy {} to {}", source.display(), temp.display()))?;
     sync_file(&temp)?;
@@ -1907,6 +2076,52 @@ fn rollback_restore(id: NodeId, data_dir: &FsPath, rollback_dir: &FsPath, instal
     let _ = fs::remove_dir_all(rollback_dir);
 }
 
+fn recover_interrupted_restore(id: NodeId, data_dir: &FsPath) -> Result<()> {
+    if !data_dir.is_dir() {
+        return Ok(());
+    }
+    let prefix = format!(".node-{id}-restore-rollback-");
+    let mut rollback_dirs = fs::read_dir(data_dir)
+        .with_context(|| format!("read data dir {}", data_dir.display()))?
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            (path.is_dir() && name.starts_with(&prefix)).then_some(path)
+        })
+        .collect::<Vec<_>>();
+    rollback_dirs.sort();
+
+    for rollback_dir in rollback_dirs {
+        for (_, dest) in node_data_files(id, data_dir) {
+            if dest.exists() {
+                fs::remove_file(&dest).with_context(|| {
+                    format!("remove interrupted restore file {}", dest.display())
+                })?;
+            }
+        }
+        for (_, dest) in node_data_files(id, data_dir) {
+            let Some(name) = dest.file_name() else {
+                continue;
+            };
+            let rollback = rollback_dir.join(name);
+            if rollback.exists() {
+                fs::rename(&rollback, &dest).with_context(|| {
+                    format!(
+                        "restore interrupted rollback {} to {}",
+                        rollback.display(),
+                        dest.display()
+                    )
+                })?;
+            }
+        }
+        fs::remove_dir_all(&rollback_dir)
+            .with_context(|| format!("remove restore rollback dir {}", rollback_dir.display()))?;
+        sync_file(data_dir)?;
+    }
+    Ok(())
+}
+
 fn install_restored_node_files(
     id: NodeId,
     data_dir: &FsPath,
@@ -1927,7 +2142,7 @@ fn install_restored_node_files(
 
     let rollback_dir = data_dir.join(format!(
         ".node-{id}-restore-rollback-{}",
-        current_time_millis()?
+        unique_work_suffix()?
     ));
     fs::create_dir_all(&rollback_dir)
         .with_context(|| format!("create restore rollback dir {}", rollback_dir.display()))?;
@@ -1982,11 +2197,11 @@ pub fn backup_node_data(
         .with_context(|| format!("create backup parent dir {}", backup_parent.display()))?;
     let staging_dir = backup_parent.join(format!(
         ".node-{id}-backup-staging-{}",
-        current_time_millis()?
+        unique_work_suffix()?
     ));
     let rollback_dir = backup_parent.join(format!(
         ".node-{id}-backup-rollback-{}",
-        current_time_millis()?
+        unique_work_suffix()?
     ));
     if staging_dir.exists() || rollback_dir.exists() {
         bail!("backup staging or rollback directory already exists");
@@ -2079,7 +2294,7 @@ pub fn restore_node_data(
     }
     let staging_dir = data_dir.with_file_name(format!(
         ".node-{id}-restore-staging-{}",
-        current_time_millis()?
+        unique_work_suffix()?
     ));
     if staging_dir.exists() {
         bail!(
@@ -2123,10 +2338,28 @@ pub fn read_cluster_manifest(path: impl AsRef<FsPath>) -> Result<ClusterManifest
 pub fn write_cluster_manifest(path: impl AsRef<FsPath>, manifest: &ClusterManifest) -> Result<()> {
     manifest.validate_static()?;
     let path = path.as_ref();
-    let temp_path = path.with_extension("json.tmp");
+    let _lock = ClusterManifestLock::acquire(path)?;
+    write_cluster_manifest_unlocked(path, manifest)
+}
+
+pub fn update_cluster_manifest(
+    path: impl AsRef<FsPath>,
+    update: impl FnOnce(&mut ClusterManifest) -> Result<()>,
+) -> Result<ClusterManifest> {
+    let path = path.as_ref();
+    let _lock = ClusterManifestLock::acquire(path)?;
+    let mut manifest = read_cluster_manifest(path)?;
+    update(&mut manifest)?;
+    write_cluster_manifest_unlocked(path, &manifest)?;
+    Ok(manifest)
+}
+
+fn write_cluster_manifest_unlocked(path: &FsPath, manifest: &ClusterManifest) -> Result<()> {
+    manifest.validate_static()?;
+    let temp_path = unique_temp_path(path, "json.tmp")?;
     {
         let mut file = OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
             .truncate(true)
             .open(&temp_path)
@@ -2146,6 +2379,28 @@ pub fn write_cluster_manifest(path: impl AsRef<FsPath>, manifest: &ClusterManife
         )
     })?;
     sync_parent_dir(path)
+}
+
+struct ClusterManifestLock {
+    path: PathBuf,
+}
+
+impl ClusterManifestLock {
+    fn acquire(path: &FsPath) -> Result<Self> {
+        let lock_path = path.with_extension("json.lock");
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .with_context(|| format!("acquire cluster manifest lock {}", lock_path.display()))?;
+        Ok(Self { path: lock_path })
+    }
+}
+
+impl Drop for ClusterManifestLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 pub fn load_cluster_manifest(
@@ -2296,6 +2551,9 @@ pub async fn serve(
     bind: SocketAddr,
     tls_config: Option<NodeTlsConfig>,
 ) -> Result<()> {
+    if tls_config.is_none() && !bind.ip().is_loopback() {
+        bail!("plain HTTP listener is only allowed on loopback; configure TLS for bind address {bind}");
+    }
     let state = AppState::new(config)?;
     let catch_up_interval = state.config().catch_up_interval;
     spawn_anti_entropy_loop(state.clone(), catch_up_interval);
@@ -2524,6 +2782,7 @@ async fn submit_local_command_to_peer(
     token: &str,
     sender: NodeId,
     signing_key: &str,
+    cluster_generation: u64,
     request_id: RequestId,
     command: Command,
 ) -> Result<ClientResponse> {
@@ -2535,9 +2794,12 @@ async fn submit_local_command_to_peer(
         token,
         sender,
         signing_key,
-        &ClientCommand {
-            request_id,
-            command,
+        &PeerClientCommand {
+            cluster_generation,
+            request: ClientCommand {
+                request_id,
+                command,
+            },
         },
     )
     .await
@@ -2559,9 +2821,10 @@ async fn fetch_decisions_from_peer(
     token: &str,
     sender: NodeId,
     signing_key: &str,
+    cluster_generation: u64,
     from: Slot,
 ) -> Result<DecisionBatch> {
-    let path = format!("/decisions/{from}");
+    let path = decision_path(from, cluster_generation);
     let response = signed_empty_request(
         client,
         reqwest::Method::GET,
@@ -2582,6 +2845,14 @@ async fn fetch_decisions_from_peer(
         .json::<DecisionBatch>()
         .await
         .context("decode decisions response")
+}
+
+fn decision_path(from: Slot, cluster_generation: u64) -> String {
+    if cluster_generation == 0 {
+        format!("/decisions/{from}")
+    } else {
+        format!("/decisions/{from}?cluster_generation={cluster_generation}")
+    }
 }
 
 async fn signed_json_request<T: Serialize>(
@@ -2970,10 +3241,11 @@ async fn metrics(
 async fn record(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<RecordRequest>,
+    Json(request): Json<PeerRecordRequest>,
 ) -> Result<Json<RecordReply<Command>>, AppError> {
     ensure_signed_cluster_peer(&state, &headers, "POST", "/record", &request)?;
-    Ok(Json(state.record_local(request).await?))
+    ensure_cluster_generation(&state.config(), request.cluster_generation)?;
+    Ok(Json(state.record_local(request.request).await?))
 }
 
 async fn command(
@@ -2992,12 +3264,13 @@ async fn command(
 async fn command_local(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<ClientCommand>,
+    Json(request): Json<PeerClientCommand>,
 ) -> Result<Json<ClientResponse>, AppError> {
     ensure_signed_cluster_peer(&state, &headers, "POST", "/command/local", &request)?;
+    ensure_cluster_generation(&state.config(), request.cluster_generation)?;
     Ok(Json(
         state
-            .propose_client_command(request.request_id, request.command)
+            .propose_client_command(request.request.request_id, request.request.command)
             .await?,
     ))
 }
@@ -3005,18 +3278,26 @@ async fn command_local(
 async fn apply(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<ApplyRequest>,
+    Json(request): Json<PeerApplyRequest>,
 ) -> Result<Json<CommandResult>, AppError> {
     ensure_signed_cluster_peer(&state, &headers, "POST", "/apply", &request)?;
-    Ok(Json(state.apply_local(request).await?))
+    ensure_cluster_generation(&state.config(), request.cluster_generation)?;
+    Ok(Json(state.apply_local(request.request).await?))
 }
 
 async fn decisions(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(from): Path<Slot>,
+    Query(query): Query<DecisionQuery>,
 ) -> Result<Json<DecisionBatch>, AppError> {
-    ensure_signed_cluster_peer_empty(&state, &headers, "GET", &format!("/decisions/{from}"))?;
+    ensure_signed_cluster_peer_empty(
+        &state,
+        &headers,
+        "GET",
+        &decision_path(from, query.cluster_generation),
+    )?;
+    ensure_cluster_generation(&state.config(), query.cluster_generation)?;
     Ok(Json(state.decisions_since(from).await))
 }
 
@@ -3309,6 +3590,24 @@ fn current_time_millis() -> Result<u128> {
         .as_millis())
 }
 
+fn unique_temp_path(path: &FsPath, suffix: &str) -> Result<PathBuf> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("path {} has no file name", path.display()))?
+        .to_string_lossy();
+    Ok(path.with_file_name(format!(".{file_name}.{}.{suffix}", unique_work_suffix()?)))
+}
+
+fn unique_work_suffix() -> Result<String> {
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    Ok(format!(
+        "{}.{}.{}",
+        std::process::id(),
+        current_time_millis()?,
+        sequence
+    ))
+}
+
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(bytes.len() * 2);
@@ -3590,6 +3889,31 @@ mod tests {
             encode_hex(&stale_signature).parse().unwrap(),
         );
         assert!(ensure_signed_cluster_peer(&state, &bad, "POST", "/apply", &request).is_err());
+    }
+
+    #[tokio::test]
+    async fn apply_endpoint_rejects_mismatched_peer_generation() {
+        let state = two_peer_state();
+        state.config.lock().unwrap().cluster_generation = 2;
+        let request = PeerApplyRequest {
+            cluster_generation: 1,
+            request: ApplyRequest {
+                slot: 0,
+                command: Command::Put {
+                    key: "stale-generation".into(),
+                    value: "bad".into(),
+                },
+            },
+        };
+        let body = serde_json::to_vec(&request).unwrap();
+        let headers = signed_cluster_headers(2, "node-2-key", "POST", "/apply", &body);
+
+        assert!(apply(State(state.clone()), headers, Json(request))
+            .await
+            .is_err());
+        let inner = state.inner.lock().await;
+        assert_eq!(inner.next_apply, 0);
+        assert_eq!(inner.kv.stale_value("stale-generation"), None);
     }
 
     #[test]
@@ -4652,8 +4976,9 @@ mod tests {
         state.apply_decision(0, applied.clone()).unwrap();
         state.apply_decision(2, pending.clone()).unwrap();
 
-        let batch = state.decisions_since(0, 10);
+        let batch = state.decisions_since(0, 10, 42);
 
+        assert_eq!(batch.cluster_generation, 42);
         assert_eq!(batch.from, 0);
         assert_eq!(batch.next_apply, 1);
         assert_eq!(
@@ -5074,6 +5399,61 @@ mod tests {
         );
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn apply_decision_rejects_conflict_for_already_applied_slot() {
+        let mut state = empty_node_state();
+
+        state
+            .apply_decision(
+                0,
+                Command::Put {
+                    key: "a".into(),
+                    value: "one".into(),
+                },
+            )
+            .unwrap();
+        let result = state.apply_decision(
+            0,
+            Command::Put {
+                key: "a".into(),
+                value: "two".into(),
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(state.kv.stale_value("a"), Some("one"));
+    }
+
+    #[tokio::test]
+    async fn serve_rejects_plain_http_on_non_loopback_bind() {
+        let config = NodeConfig {
+            id: 1,
+            leader: Some(1),
+            cluster_generation: 0,
+            hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            node_signing_key: "node-1-key".into(),
+            peer_signing_keys: HashMap::new(),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
+            data_dir: None,
+            cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
+            peers: vec![Peer {
+                id: 1,
+                url: "http://127.0.0.1:1".into(),
+            }],
+        };
+
+        let error = serve(config, "0.0.0.0:0".parse().unwrap(), None)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("plain HTTP listener"));
     }
 
     #[test]

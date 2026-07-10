@@ -218,13 +218,14 @@ import time
 print(int(time.time() * 1000))
 PY
 )"
-ROTATION_SIG="$(sign_empty_peer_request "$NODE2_OLD_KEY" GET /decisions/0 2 "$ROTATION_TS")"
+ROTATION_PATH="/decisions/0?cluster_generation=6"
+ROTATION_SIG="$(sign_empty_peer_request "$NODE2_OLD_KEY" GET "$ROTATION_PATH" 2 "$ROTATION_TS")"
 curl -fsS \
   -H "x-meerkat-cluster-token: $CLUSTER_TOKEN" \
   -H "x-meerkat-node-id: 2" \
   -H "x-meerkat-timestamp-ms: $ROTATION_TS" \
   -H "x-meerkat-signature: $ROTATION_SIG" \
-  "http://127.0.0.1:7201/decisions/0" >"$LOG_DIR/decisions-with-rotated-key.out"
+  "http://127.0.0.1:7201$ROTATION_PATH" >"$LOG_DIR/decisions-with-rotated-key.out"
 python3 - <<'PY' >"$LOG_DIR/oversized-command.json"
 import json
 

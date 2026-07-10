@@ -36,6 +36,7 @@ Status:
   - [x] P6c: Manifest membership generations exposed at runtime.
   - [x] P6d: Admin runtime manifest reload with generation guard.
   - [x] P6e: Runtime member-set manifest adoption with pre-provisioned peer identity.
+  - [ ] P6f: Generation-fenced peer replication RPCs.
 - [ ] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
   - [x] P7a: Configured node identity binding for peer-only RPCs.
   - [x] P7b: HMAC-signed peer RPCs with timestamp replay window.
@@ -547,6 +548,33 @@ Review:
 Commit:
 
 - Landed in the milestone commit containing this log entry.
+
+## 2026-07-09 - P6f: Generation-Fenced Peer Replication
+
+Scope:
+
+- Added manifest generation fields to peer-only `/record`, `/apply`, and `/command/local` request envelopes.
+- Added manifest generation to peer decision batches returned by `/decisions/{from}`.
+- Rejected signed peer replication requests and catch-up batches whose generation does not match the receiver's active manifest generation.
+- Kept durable command and recorder logs backward-compatible by leaving generation fencing at the peer RPC envelope layer instead of changing replay payload semantics.
+- Updated peer request budget sizing for automatic client batching to include the new generation envelopes.
+- Added endpoint-level regression coverage proving a correctly signed stale-generation `/apply` request is rejected before state mutation.
+- Updated README and operations runbook language for generation-fenced rolling reloads.
+
+Proof:
+
+- `cargo fmt --check`
+- `cargo test -p meerkat-node`
+- `cargo test`
+- `scripts/live-test.sh`
+
+Review:
+
+- Pending autoreview. The Codex autoreview engine hit the account usage limit during the gate, `gpt-5` is unsupported for this account, and no alternate reviewer binaries are installed in this environment.
+
+Commit:
+
+- Pending.
 
 ## 2026-07-09 - P7a: Peer RPC Node Identity Binding
 
