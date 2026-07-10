@@ -1801,6 +1801,7 @@ fn load_node_state(id: NodeId, data_dir: Option<&FsPath>) -> Result<NodeState> {
                 .collect();
         }
     }
+    let replay_floor = state.next_apply;
 
     if let Some(path) = &record_log_path {
         if path.exists() {
@@ -1819,6 +1820,9 @@ fn load_node_state(id: NodeId, data_dir: Option<&FsPath>) -> Result<NodeState> {
                     Err(_) if index + 1 == lines.len() && is_torn_final_record(line) => break,
                     Err(error) => return Err(error).context("decode record log entry"),
                 };
+                if entry.slot < replay_floor {
+                    continue;
+                }
                 state
                     .recorder
                     .record(entry.slot, entry.step, entry.proposal);
@@ -1843,6 +1847,9 @@ fn load_node_state(id: NodeId, data_dir: Option<&FsPath>) -> Result<NodeState> {
                     Err(_) if index + 1 == lines.len() && is_torn_final_record(line) => break,
                     Err(error) => return Err(error).context("decode command log entry"),
                 };
+                if entry.slot < replay_floor {
+                    continue;
+                }
                 state.apply_decision(entry.slot, entry.command)?;
                 state.persisted_slots.insert(entry.slot);
             }
@@ -4863,6 +4870,42 @@ mod tests {
     }
 
     #[test]
+    fn reload_quorum_intersection_check_matches_exhaustive_quorum_pairs() {
+        fn peers(mask: u8) -> Vec<Peer> {
+            (0..5)
+                .filter(|bit| mask & (1 << bit) != 0)
+                .map(|bit| Peer {
+                    id: bit + 1,
+                    url: format!("http://127.0.0.1:72{bit:02}"),
+                })
+                .collect()
+        }
+
+        fn quorums(member_mask: u8) -> Vec<u8> {
+            let quorum = quorum_size(member_mask.count_ones() as usize) as u32;
+            (1u8..32)
+                .filter(|candidate| {
+                    candidate & !member_mask == 0 && candidate.count_ones() >= quorum
+                })
+                .collect()
+        }
+
+        for current_mask in 1u8..32 {
+            for next_mask in 1u8..32 {
+                let every_pair_intersects = quorums(current_mask)
+                    .iter()
+                    .all(|current| quorums(next_mask).iter().all(|next| current & next != 0));
+                assert_eq!(
+                    ensure_reload_quorum_intersection(&peers(current_mask), &peers(next_mask))
+                        .is_ok(),
+                    every_pair_intersects,
+                    "current={current_mask:05b} next={next_mask:05b}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn hedge_schedule_staggers_nodes_by_index() {
         let base = Duration::from_millis(25);
 
@@ -5838,6 +5881,109 @@ mod tests {
             ),
         );
         assert_eq!(reply.aggregate_prior, Some(pending_record.proposal));
+    }
+
+    #[test]
+    fn recovery_after_snapshot_install_before_log_compaction_skips_obsolete_entries() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let path = tempdir.path();
+        let mut snapshotted = empty_node_state();
+        let end = RETAIN_APPLIED_SLOTS + 2;
+        for slot in 0..end {
+            snapshotted
+                .apply_decision(
+                    slot,
+                    Command::Put {
+                        key: "latest".into(),
+                        value: slot.to_string(),
+                    },
+                )
+                .unwrap();
+        }
+        let snapshot = snapshotted.snapshot_record();
+        fs::write(
+            path.join("node-1-snapshot.json"),
+            format!("{}\n", encode_durable_record(&snapshot).unwrap()),
+        )
+        .unwrap();
+
+        let command_log = (0..end)
+            .map(|slot| {
+                encode_durable_record(&ApplyRequest {
+                    slot,
+                    command: Command::Put {
+                        key: "latest".into(),
+                        value: slot.to_string(),
+                    },
+                })
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(
+            path.join("node-1-commands.jsonl"),
+            format!("{command_log}\n"),
+        )
+        .unwrap();
+
+        let old_record = RecordRequest {
+            slot: 0,
+            step: FIRST_ROUND_STEP,
+            proposal: Proposal::new(HIGHEST_PRIORITY, 1, Command::Get { key: "old".into() }),
+        };
+        let future_record = RecordRequest {
+            slot: end,
+            step: FIRST_ROUND_STEP,
+            proposal: Proposal::new(
+                HIGHEST_PRIORITY,
+                1,
+                Command::Get {
+                    key: "future".into(),
+                },
+            ),
+        };
+        fs::write(
+            path.join("node-1-records.jsonl"),
+            format!(
+                "{}\n{}\n",
+                encode_durable_record(&old_record).unwrap(),
+                encode_durable_record(&future_record).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let mut restored = load_node_state(1, Some(path)).unwrap();
+
+        assert_eq!(restored.next_apply, end);
+        let expected_latest = (end - 1).to_string();
+        assert_eq!(
+            restored.kv.stale_value("latest"),
+            Some(expected_latest.as_str())
+        );
+        let new_old_proposal = Proposal::new(
+            HIGHEST_PRIORITY,
+            2,
+            Command::Get {
+                key: "new-old".into(),
+            },
+        );
+        let old_reply =
+            restored
+                .recorder
+                .record(old_record.slot, old_record.step, new_old_proposal.clone());
+        assert_eq!(old_reply.first_current, Some(new_old_proposal));
+        let future_reply = restored.recorder.record(
+            future_record.slot,
+            future_record.step,
+            Proposal::new(
+                HIGHEST_PRIORITY,
+                2,
+                Command::Get {
+                    key: "other-future".into(),
+                },
+            ),
+        );
+        assert_eq!(future_reply.first_current, Some(future_record.proposal));
     }
 
     #[test]

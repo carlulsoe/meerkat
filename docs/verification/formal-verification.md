@@ -59,7 +59,13 @@ Request-ID tests cover retries in different log slots and require the original r
 
 Normal client `get` is a replicated command, not a local read. A client-path test requires a completed write to occupy an earlier slot than a subsequent read and requires that read to observe the write. A gap test places the read in a future slot, proves the result waiter remains blocked, closes the earlier gap with a write, and then requires the read to return the written value. The separately named `stale-get` endpoint intentionally bypasses consensus and provides no linearizability guarantee.
 
-The next high-value check is persistence replay of recorder state and applied command state across restart, including snapshot and compaction boundaries. This may stay as deterministic integration testing rather than Kani.
+### Persistence, Compaction, And Reconfiguration
+
+Durable command and recorder entries are checksummed and synced before acknowledgement. Snapshots and compacted logs use synced temporary files, atomic rename, and parent-directory sync. Recovery tests cover applied state, pending decisions, recorder state, torn final records, non-final corruption, snapshot corruption, snapshot installation, and compaction.
+
+Snapshot installation intentionally precedes command/recorder log compaction. Recovery therefore treats the installed snapshot's `next_apply` as a fixed replay floor and ignores older entries in either still-uncompacted log. A regression recreates a crash after snapshot rename but before either compaction, with more applied slots than retained history, and requires successful recovery of the snapshot plus post-snapshot recorder state.
+
+Runtime membership reloads require every old majority to intersect every new majority and fence peer traffic by manifest generation. An exhaustive test enumerates all 961 pairs of non-empty membership subsets over five node IDs, enumerates all majority quorums for both configurations, and proves the implementation predicate accepts exactly the pairs where every old/new quorum pair intersects. Integration tests also require rejected generation/member/key transitions to leave active configuration unchanged.
 
 ## Tool Notes
 

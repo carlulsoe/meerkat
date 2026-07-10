@@ -168,6 +168,36 @@ Commit:
 
 - Landed in the milestone commit containing this log entry.
 
+## 2026-07-10 - FV5: Crash-Safe Snapshot Replay And Reconfiguration Audit
+
+Scope:
+
+- Fixed recovery after a crash between atomic snapshot installation and command/recorder log compaction by using the snapshot `next_apply` cursor as a fixed replay floor.
+- Prevented obsolete pre-snapshot command entries from failing recovery after their applied results have been pruned.
+- Prevented obsolete recorder entries from being resurrected while preserving all post-snapshot recorder state.
+- Added a regression recreating the exact pre-compaction crash state with more applied slots than the retained history window, an uncompacted full command log, and mixed old/future recorder entries.
+- Exhaustively compared the runtime reconfiguration predicate with concrete old/new majority-quorum intersection for all 961 non-empty membership-set pairs over five nodes.
+- Documented durable-write, snapshot/compaction, recovery, generation-fencing, and reconfiguration evidence and boundaries.
+
+Proof:
+
+- `cargo fmt --all`
+- `cargo fmt --check`
+- `cargo test -p meerkat-node recovery_after_snapshot_install_before_log_compaction_skips_obsolete_entries -- --nocapture`
+- `cargo test -p meerkat-node reload_quorum_intersection_check_matches_exhaustive_quorum_pairs -- --nocapture`
+- `cargo test` (workspace: 112 unit tests and all doc tests passed)
+- `scripts/verify-formal.sh` (all harnesses successful; every reported cover property satisfied)
+- `scripts/live-test.sh` (three-node live test passed)
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.84`).
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
 ## 2026-07-09 - P0: Production Target Ledger
 
 Scope:
