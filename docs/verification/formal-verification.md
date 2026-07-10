@@ -8,7 +8,7 @@ Run the current Rust harnesses:
 scripts/verify-formal.sh
 ```
 
-The harnesses are compiled only with `cfg(kani)` and do not affect normal builds or tests.
+The harnesses are compiled only with `cfg(kani)` and do not affect normal builds or tests. Every harness with reachability obligations uses `kani::cover!`; `scripts/verify-formal.sh` fails if Kani reports any unsatisfied cover property, so an unreachable assertion path cannot silently count as useful evidence.
 
 ## Current Rust Harnesses
 
@@ -20,15 +20,15 @@ The harnesses are compiled only with `cfg(kani)` and do not affect normal builds
 - `quepaxa-core`: a three-recorder quorum tolerates one unavailable recorder and blocks when fewer than two recorders are live.
 - `quepaxa-sim`: intersecting phase-2 quorums agree when the shared recorder carries the maximum prior aggregate.
 - `quepaxa-sim`: majority delivery is enough to satisfy a three-recorder quorum.
-- `meerkat-kv`: compare-and-swap only writes on an expected-value match.
-- `meerkat-kv`: leases never move to a lower epoch, cannot transfer to another holder at the same epoch, release requires the matching holder and epoch, and lease-guarded writes require the matching holder and epoch.
+- `meerkat-kv`: compare-and-swap only writes on an expected-value match. The harness invokes the same generic transition function used by the production state machine rather than a proof-only copy.
+- `meerkat-kv`: leases never move to a lower epoch, cannot transfer to another holder at the same epoch, release requires the matching holder and epoch, and lease-guarded writes require the matching holder and epoch. These harnesses invoke the production lease transition and guard functions.
 
 ## Verification Plan
 
 Use three layers rather than trying to verify the whole node at once.
 
 1. Protocol model: model one-slot QuePaxa with TLA+/Apalache or Stateright. Check agreement, validity, no divergent decisions, and catch-up behavior under reordered, dropped, duplicated, and delayed messages.
-2. Executable core: keep adding Kani proof harnesses for bounded Rust checks over core protocol/data-structure behavior.
+2. Executable core: keep adding Kani proof harnesses for bounded Rust checks over core protocol/data-structure behavior. Prefer generic production transition functions that can be instantiated with small symbolic types; do not maintain proof-only shadow implementations.
 3. Runtime/concurrency: use Loom only if the node introduces shared-memory concurrency. The current design should prefer message passing, deterministic simulation, and live cluster tests.
 
 The next high-value checks are:

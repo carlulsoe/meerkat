@@ -53,6 +53,35 @@ Status:
   - [x] P8f: Request tracing documentation and observability closeout.
 - [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
 
+## 2026-07-10 - FV1: Non-Vacuous Kani Proofs And Shared KV Transitions
+
+Scope:
+
+- Added explicit reachability obligations for the core fast path, phase two, catch-up, quorum availability, simulator quorum schedules, and KV acceptance/rejection paths.
+- Made unsatisfied Kani cover properties fail `scripts/verify-formal.sh`.
+- Replaced proof-only KV/CAS and lease behavior with generic transition functions shared by the production state machine and Kani harnesses.
+- Expanded symbolic inputs so both successful and rejected protocol branches are reachable.
+- Documented the non-vacuity gate and the requirement that executable proofs exercise production transitions.
+
+Proof:
+
+- `cargo fmt --all`
+- `cargo fmt --check`
+- `cargo test -p meerkat-kv -p quepaxa-core -p quepaxa-sim`
+- `cargo test` (workspace: 103 unit tests and all doc tests passed)
+- `scripts/live-test.sh` (three-node live test passed)
+- `cargo kani -p meerkat-kv --harness lease_guarded_write_requires_matching_holder_and_epoch` (39 checks, 2/2 cover properties, successful)
+- `scripts/verify-formal.sh` (all harnesses successful; every reported cover property satisfied)
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.84`).
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
 ## 2026-07-09 - P0: Production Target Ledger
 
 Scope:

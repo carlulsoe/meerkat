@@ -854,7 +854,11 @@ mod verification {
     #[kani::proof]
     fn fast_path_requires_unanimous_highest_priority_first_proposal() {
         let left = proposal(1);
-        let right = proposal(2);
+        let right = if kani::any() {
+            left.clone()
+        } else {
+            proposal(2)
+        };
         let required_priority: Priority = kani::any();
         let replies = [
             RecordReply {
@@ -871,7 +875,11 @@ mod verification {
             },
         ];
 
-        if let Some(decided) = unanimous_first_with_priority(&replies, required_priority) {
+        let decision = unanimous_first_with_priority(&replies, required_priority);
+        kani::cover!(decision.is_some(), "fast-path decision is reachable");
+        kani::cover!(decision.is_none(), "fast-path rejection is reachable");
+
+        if let Some(decided) = decision {
             assert_eq!(left, right);
             assert_eq!(decided, left);
             assert_eq!(decided.priority, required_priority);
@@ -899,7 +907,11 @@ mod verification {
                 recorder: 1,
                 step,
                 first_current: None,
-                aggregate_prior: maybe_prior(2),
+                aggregate_prior: if kani::any() {
+                    Some(working.clone())
+                } else {
+                    maybe_prior(2)
+                },
             },
             RecordReply {
                 recorder: 2,
@@ -916,7 +928,21 @@ mod verification {
         ];
         let best = best_prior(&replies);
 
-        match phase_two_decision(slot, step, &working, &config, &replies) {
+        let result = phase_two_decision(slot, step, &working, &config, &replies);
+        kani::cover!(
+            matches!(result, Ok(Some(_))),
+            "phase-two decision is reachable"
+        );
+        kani::cover!(
+            matches!(result, Ok(None)),
+            "phase-two continuation is reachable"
+        );
+        kani::cover!(
+            matches!(result, Err(ProposeError::MissingProposal { .. })),
+            "phase-two missing-prior error is reachable"
+        );
+
+        match result {
             Ok(Some(decision)) => {
                 assert_eq!(Some(working.clone()), best);
                 assert_eq!(decision.slot, slot);
@@ -961,7 +987,18 @@ mod verification {
             },
         ];
 
-        match catch_up_to_higher_step(current_step, &replies) {
+        let result = catch_up_to_higher_step(current_step, &replies);
+        kani::cover!(
+            matches!(result, Ok(Some(_))),
+            "higher-step catch-up is reachable"
+        );
+        kani::cover!(matches!(result, Ok(None)), "no-catch-up path is reachable");
+        kani::cover!(
+            matches!(result, Err(ProposeError::MissingProposal { .. })),
+            "malformed catch-up reply is reachable"
+        );
+
+        match result {
             Ok(Some((adopted_step, adopted))) => {
                 assert!(adopted_step > current_step);
                 assert!(replies.iter().any(|reply| {
@@ -1032,6 +1069,9 @@ mod verification {
         let crashed_c: bool = kani::any();
         let live = (!crashed_a as usize) + (!crashed_b as usize) + (!crashed_c as usize);
         let quorum = (3 / 2) + 1;
+
+        kani::cover!(live >= quorum, "live quorum is reachable");
+        kani::cover!(live < quorum, "lost quorum is reachable");
 
         if live >= quorum {
             assert!(live >= 2);

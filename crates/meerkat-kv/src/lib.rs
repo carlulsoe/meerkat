@@ -169,6 +169,84 @@ pub struct LeaseGuard {
     pub epoch: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum CasTransition<T> {
+    Applied { previous: Option<T>, value: T },
+    Rejected { previous: Option<T> },
+}
+
+fn cas_transition<T: Clone + Eq>(
+    previous: Option<T>,
+    expected: Option<T>,
+    value: T,
+) -> CasTransition<T> {
+    if previous == expected {
+        CasTransition::Applied { previous, value }
+    } else {
+        CasTransition::Rejected { previous }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LeaseTransition<T> {
+    Acquired { holder: T, epoch: u64 },
+    Conflict { holder: T, epoch: u64 },
+    Released,
+    NotHeld,
+}
+
+fn acquire_lease_transition<T: Clone + Eq>(
+    existing: Option<(T, u64)>,
+    holder: T,
+    epoch: u64,
+) -> (Option<(T, u64)>, LeaseTransition<T>) {
+    match existing {
+        Some((existing_holder, existing_epoch)) if existing_epoch > epoch => (
+            Some((existing_holder.clone(), existing_epoch)),
+            LeaseTransition::Conflict {
+                holder: existing_holder,
+                epoch: existing_epoch,
+            },
+        ),
+        Some((existing_holder, existing_epoch))
+            if existing_epoch == epoch && existing_holder != holder =>
+        {
+            (
+                Some((existing_holder.clone(), existing_epoch)),
+                LeaseTransition::Conflict {
+                    holder: existing_holder,
+                    epoch: existing_epoch,
+                },
+            )
+        }
+        _ => (
+            Some((holder.clone(), epoch)),
+            LeaseTransition::Acquired { holder, epoch },
+        ),
+    }
+}
+
+fn release_lease_transition<T: Clone + Eq>(
+    existing: Option<(T, u64)>,
+    holder: T,
+    epoch: u64,
+) -> (Option<(T, u64)>, LeaseTransition<T>) {
+    match existing {
+        Some((existing_holder, existing_epoch))
+            if existing_holder == holder && existing_epoch == epoch =>
+        {
+            (None, LeaseTransition::Released)
+        }
+        _ => (existing, LeaseTransition::NotHeld),
+    }
+}
+
+fn lease_guard_allows_write<T: Eq>(existing: Option<(&T, u64)>, holder: &T, epoch: u64) -> bool {
+    existing.is_some_and(|(existing_holder, existing_epoch)| {
+        existing_holder == holder && existing_epoch == epoch
+    })
+}
+
 #[derive(Clone, Debug)]
 #[cfg_attr(not(kani), derive(Deserialize, Eq, PartialEq, Serialize))]
 struct RequestRecord {
@@ -227,44 +305,68 @@ impl KvState {
                 value,
             } => {
                 let previous = self.values.get(&key).cloned();
-                let applied = previous == expected;
-                if applied {
-                    self.values.insert(key, value);
+                match cas_transition(previous, expected, value) {
+                    CasTransition::Applied { previous, value } => {
+                        self.values.insert(key, value);
+                        CommandResult::CompareAndSwap {
+                            previous,
+                            applied: true,
+                        }
+                    }
+                    CasTransition::Rejected { previous } => CommandResult::CompareAndSwap {
+                        previous,
+                        applied: false,
+                    },
                 }
-                CommandResult::CompareAndSwap { previous, applied }
             }
             Command::GetLease { name } => CommandResult::Lease(self.leases.get(&name).cloned()),
             Command::AcquireLease {
                 name,
                 holder,
                 epoch,
-            } => match self.leases.get(&name) {
-                Some(existing) if existing.epoch > epoch => CommandResult::LeaseConflict {
-                    holder: existing.holder.clone(),
-                    epoch: existing.epoch,
-                },
-                Some(existing) if existing.epoch == epoch && existing.holder != holder => {
-                    CommandResult::LeaseConflict {
-                        holder: existing.holder.clone(),
-                        epoch: existing.epoch,
-                    }
-                }
-                _ => {
+            } => {
+                let existing = self
+                    .leases
+                    .get(&name)
+                    .map(|lease| (lease.holder.clone(), lease.epoch));
+                let (next, result) = acquire_lease_transition(existing, holder, epoch);
+                if let Some((holder, epoch)) = next {
                     self.leases.insert(name, Lease { holder, epoch });
-                    CommandResult::LeaseAcquired { epoch }
                 }
-            },
+                match result {
+                    LeaseTransition::Acquired { epoch, .. } => {
+                        CommandResult::LeaseAcquired { epoch }
+                    }
+                    LeaseTransition::Conflict { holder, epoch } => {
+                        CommandResult::LeaseConflict { holder, epoch }
+                    }
+                    _ => unreachable!("acquire transition only acquires or conflicts"),
+                }
+            }
             Command::ReleaseLease {
                 name,
                 holder,
                 epoch,
-            } => match self.leases.get(&name) {
-                Some(existing) if existing.holder == holder && existing.epoch == epoch => {
-                    self.leases.remove(&name);
-                    CommandResult::LeaseReleased
+            } => {
+                let existing = self
+                    .leases
+                    .get(&name)
+                    .map(|lease| (lease.holder.clone(), lease.epoch));
+                let (next, result) = release_lease_transition(existing, holder, epoch);
+                match next {
+                    Some((holder, epoch)) => {
+                        self.leases.insert(name, Lease { holder, epoch });
+                    }
+                    None => {
+                        self.leases.remove(&name);
+                    }
                 }
-                _ => CommandResult::LeaseNotHeld,
-            },
+                match result {
+                    LeaseTransition::Released => CommandResult::LeaseReleased,
+                    LeaseTransition::NotHeld => CommandResult::LeaseNotHeld,
+                    _ => unreachable!("release transition only releases or rejects"),
+                }
+            }
             Command::PutIfLease { key, value, lease } => self.apply_put_if_lease(key, value, lease),
         }
     }
@@ -323,9 +425,13 @@ impl KvState {
         lease: LeaseGuard,
     ) -> CommandResult {
         let current = self.leases.get(&lease.name).cloned();
-        let written = current
-            .as_ref()
-            .is_some_and(|current| current.holder == lease.holder && current.epoch == lease.epoch);
+        let written = lease_guard_allows_write(
+            current
+                .as_ref()
+                .map(|current| (&current.holder, current.epoch)),
+            &lease.holder,
+            lease.epoch,
+        );
 
         if written {
             self.values.insert(key, value);
@@ -1083,19 +1189,7 @@ mod tests {
 
 #[cfg(kani)]
 mod verification {
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum CasResult {
-        Applied { previous: Option<u8>, value: u8 },
-        Rejected { previous: Option<u8> },
-    }
-
-    fn cas_transition(previous: Option<u8>, expected: Option<u8>, value: u8) -> CasResult {
-        if previous == expected {
-            CasResult::Applied { previous, value }
-        } else {
-            CasResult::Rejected { previous }
-        }
-    }
+    use super::*;
 
     fn put_then_cas_transaction(
         initial_a: Option<u8>,
@@ -1103,72 +1197,12 @@ mod verification {
         expected: Option<u8>,
         value_a: u8,
         value_b: u8,
-    ) -> (Option<u8>, Option<u8>, bool, CasResult) {
+    ) -> (Option<u8>, Option<u8>, bool, CasTransition<u8>) {
         let cas = cas_transition(initial_a, expected, value_a);
         match cas {
-            CasResult::Applied { .. } => (Some(value_a), Some(value_b), true, cas),
-            CasResult::Rejected { .. } => (initial_a, initial_b, false, cas),
+            CasTransition::Applied { .. } => (Some(value_a), Some(value_b), true, cas),
+            CasTransition::Rejected { .. } => (initial_a, initial_b, false, cas),
         }
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum LeaseResult {
-        Acquired { holder: bool, epoch: u64 },
-        Conflict { holder: bool, epoch: u64 },
-        Released,
-        NotHeld,
-    }
-
-    fn acquire_transition(
-        existing: Option<(bool, u64)>,
-        holder: bool,
-        epoch: u64,
-    ) -> (Option<(bool, u64)>, LeaseResult) {
-        match existing {
-            Some((existing_holder, existing_epoch)) if existing_epoch > epoch => (
-                existing,
-                LeaseResult::Conflict {
-                    holder: existing_holder,
-                    epoch: existing_epoch,
-                },
-            ),
-            Some((existing_holder, existing_epoch))
-                if existing_epoch == epoch && existing_holder != holder =>
-            {
-                (
-                    existing,
-                    LeaseResult::Conflict {
-                        holder: existing_holder,
-                        epoch: existing_epoch,
-                    },
-                )
-            }
-            _ => (
-                Some((holder, epoch)),
-                LeaseResult::Acquired { holder, epoch },
-            ),
-        }
-    }
-
-    fn release_transition(
-        existing: Option<(bool, u64)>,
-        holder: bool,
-        epoch: u64,
-    ) -> (Option<(bool, u64)>, LeaseResult) {
-        match existing {
-            Some((existing_holder, existing_epoch))
-                if existing_holder == holder && existing_epoch == epoch =>
-            {
-                (None, LeaseResult::Released)
-            }
-            _ => (existing, LeaseResult::NotHeld),
-        }
-    }
-
-    fn lease_guard_allows_write(existing: Option<(bool, u64)>, holder: bool, epoch: u64) -> bool {
-        existing.is_some_and(|(existing_holder, existing_epoch)| {
-            existing_holder == holder && existing_epoch == epoch
-        })
     }
 
     #[kani::proof]
@@ -1176,9 +1210,18 @@ mod verification {
         let previous: Option<u8> = kani::any();
         let expected: Option<u8> = kani::any();
         let value: u8 = kani::any();
+        let result = cas_transition(previous, expected, value);
+        kani::cover!(
+            matches!(result, CasTransition::Applied { .. }),
+            "CAS success is reachable"
+        );
+        kani::cover!(
+            matches!(result, CasTransition::Rejected { .. }),
+            "CAS rejection is reachable"
+        );
 
-        match cas_transition(previous, expected, value) {
-            CasResult::Applied {
+        match result {
+            CasTransition::Applied {
                 previous: observed,
                 value: written,
             } => {
@@ -1186,7 +1229,7 @@ mod verification {
                 assert_eq!(observed, previous);
                 assert_eq!(written, value);
             }
-            CasResult::Rejected { previous: observed } => {
+            CasTransition::Rejected { previous: observed } => {
                 assert_ne!(previous, expected);
                 assert_eq!(observed, previous);
             }
@@ -1203,9 +1246,11 @@ mod verification {
 
         let (final_a, final_b, applied, cas_result) =
             put_then_cas_transaction(initial_a, initial_b, expected, value_a, value_b);
+        kani::cover!(applied, "transaction commit is reachable");
+        kani::cover!(!applied, "transaction rollback is reachable");
 
         match cas_result {
-            CasResult::Applied {
+            CasTransition::Applied {
                 previous,
                 value: written,
             } => {
@@ -1214,7 +1259,7 @@ mod verification {
                 assert_eq!(final_a, Some(written));
                 assert_eq!(final_b, Some(value_b));
             }
-            CasResult::Rejected { previous } => {
+            CasTransition::Rejected { previous } => {
                 assert!(!applied);
                 assert_ne!(previous, expected);
                 assert_eq!(final_a, initial_a);
@@ -1225,22 +1270,23 @@ mod verification {
 
     #[kani::proof]
     fn leases_never_move_to_lower_epoch() {
-        let existing_holder: bool = kani::any();
+        let existing_holder: u8 = kani::any();
         let existing_epoch: u64 = kani::any();
-        let requested_holder: bool = kani::any();
+        let requested_holder: u8 = kani::any();
         let requested_epoch: u64 = kani::any();
         kani::assume(requested_epoch < existing_epoch);
 
-        let (lease, result) = acquire_transition(
+        let (lease, result) = acquire_lease_transition(
             Some((existing_holder, existing_epoch)),
             requested_holder,
             requested_epoch,
         );
+        kani::cover!(true, "lower-epoch acquisition is reachable");
 
         assert_eq!(lease, Some((existing_holder, existing_epoch)));
         assert_eq!(
             result,
-            LeaseResult::Conflict {
+            LeaseTransition::Conflict {
                 holder: existing_holder,
                 epoch: existing_epoch,
             }
@@ -1254,12 +1300,13 @@ mod verification {
         let epoch: u64 = kani::any();
 
         let (lease, result) =
-            acquire_transition(Some((existing_holder, epoch)), requested_holder, epoch);
+            acquire_lease_transition(Some((existing_holder, epoch)), requested_holder, epoch);
+        kani::cover!(true, "same-epoch transfer attempt is reachable");
 
         assert_eq!(lease, Some((existing_holder, epoch)));
         assert_eq!(
             result,
-            LeaseResult::Conflict {
+            LeaseTransition::Conflict {
                 holder: existing_holder,
                 epoch,
             }
@@ -1273,13 +1320,16 @@ mod verification {
         let same_holder: bool = kani::any();
         let release_holder = same_holder;
         let (lease, result) =
-            release_transition(Some((true, existing_epoch)), release_holder, release_epoch);
+            release_lease_transition(Some((true, existing_epoch)), release_holder, release_epoch);
+        let should_release = same_holder && release_epoch == existing_epoch;
+        kani::cover!(should_release, "matching lease release is reachable");
+        kani::cover!(!should_release, "rejected lease release is reachable");
 
-        if same_holder && release_epoch == existing_epoch {
-            assert_eq!(result, LeaseResult::Released);
+        if should_release {
+            assert_eq!(result, LeaseTransition::Released);
             assert_eq!(lease, None);
         } else {
-            assert_eq!(result, LeaseResult::NotHeld);
+            assert_eq!(result, LeaseTransition::NotHeld);
             assert_eq!(lease, Some((true, existing_epoch)));
         }
     }
@@ -1290,25 +1340,24 @@ mod verification {
         let existing_epoch: u64 = kani::any();
         let requested_holder: bool = kani::any();
         let requested_epoch: u64 = kani::any();
-
-        let written = lease_guard_allows_write(
-            Some((existing_holder, existing_epoch)),
-            requested_holder,
-            requested_epoch,
-        );
+        let lease_present: bool = kani::any();
+        let existing = lease_present.then_some((&existing_holder, existing_epoch));
+        let written = lease_guard_allows_write(existing, &requested_holder, requested_epoch);
+        kani::cover!(written, "lease-guarded write is reachable");
+        kani::cover!(!written, "rejected lease-guarded write is reachable");
 
         if written {
             assert_eq!(requested_holder, existing_holder);
             assert_eq!(requested_epoch, existing_epoch);
-        } else if requested_holder == existing_holder {
+        } else if lease_present && requested_holder == existing_holder {
             assert_ne!(requested_epoch, existing_epoch);
-        } else if requested_epoch == existing_epoch {
+        } else if lease_present && requested_epoch == existing_epoch {
             assert_ne!(requested_holder, existing_holder);
         }
 
         assert!(!lease_guard_allows_write(
             None,
-            requested_holder,
+            &requested_holder,
             requested_epoch
         ));
     }

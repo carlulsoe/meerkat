@@ -465,6 +465,11 @@ mod verification {
         let left_decision = best_prior(&left_replies).unwrap();
         let right_decision = best_prior(&right_replies).unwrap();
 
+        kani::cover!(
+            left_decision == shared && right_decision == shared,
+            "shared-maximum quorum intersection is reachable"
+        );
+
         assert_eq!(left_decision, shared);
         assert_eq!(right_decision, shared);
         assert_eq!(left_decision.value, right_decision.value);
@@ -477,6 +482,9 @@ mod verification {
         let delivered_c: bool = kani::any();
         let delivered = (delivered_a as usize) + (delivered_b as usize) + (delivered_c as usize);
         let quorum = (3 / 2) + 1;
+
+        kani::cover!(delivered >= quorum, "majority delivery is reachable");
+        kani::cover!(delivered < quorum, "minority delivery is reachable");
 
         if delivered >= quorum {
             assert!(delivered >= 2);
