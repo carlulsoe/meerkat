@@ -52,7 +52,9 @@ mod kani_collections {
     }
 }
 
-use meerkat_log::ReplicatedLog;
+#[cfg(not(kani))]
+use meerkat_log::Application;
+use meerkat_log::{ReplicatedStateMachine, StateMachine};
 use quepaxa_core::{NodeId, ProposeError};
 use serde::{Deserialize, Serialize};
 
@@ -441,6 +443,49 @@ impl KvState {
     }
 }
 
+impl StateMachine for KvState {
+    type Event = Command;
+    type Output = CommandResult;
+
+    fn apply(&mut self, event: Self::Event) -> Self::Output {
+        KvState::apply(self, event)
+    }
+}
+
+#[cfg(not(kani))]
+#[derive(Clone, Debug, Default)]
+pub struct KvApplication {
+    state: KvState,
+}
+
+#[cfg(not(kani))]
+impl KvApplication {
+    pub fn state(&self) -> &KvState {
+        &self.state
+    }
+}
+
+#[cfg(not(kani))]
+impl Application for KvApplication {
+    fn apply(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        let command = serde_json::from_slice::<Command>(payload)
+            .map_err(|error| format!("decode KV command: {error}"))?;
+        serde_json::to_vec(&self.state.apply(command))
+            .map_err(|error| format!("encode KV result: {error}"))
+    }
+
+    fn snapshot(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&self.state).map_err(|error| format!("encode KV snapshot: {error}"))
+    }
+
+    fn restore(&mut self, snapshot: &[u8]) -> Result<(), String> {
+        let state = serde_json::from_slice(snapshot)
+            .map_err(|error| format!("decode KV snapshot: {error}"))?;
+        self.state = state;
+        Ok(())
+    }
+}
+
 fn is_failed_transaction_result(result: &CommandResult) -> bool {
     matches!(
         result,
@@ -455,15 +500,13 @@ fn is_failed_transaction_result(result: &CommandResult) -> bool {
 
 #[derive(Clone, Debug)]
 pub struct KvStore {
-    log: ReplicatedLog<Command>,
-    state: KvState,
+    machine: ReplicatedStateMachine<KvState>,
 }
 
 impl KvStore {
     pub fn new(recorders: impl IntoIterator<Item = NodeId>, leader: Option<NodeId>) -> Self {
         Self {
-            log: ReplicatedLog::new(recorders, leader),
-            state: KvState::default(),
+            machine: ReplicatedStateMachine::new(recorders, leader, KvState::default()),
         }
     }
 
@@ -472,19 +515,99 @@ impl KvStore {
         proposer: NodeId,
         command: Command,
     ) -> Result<CommandResult, ProposeError> {
-        let decision = self.log.append(proposer, command)?;
-        Ok(self.state.apply(decision.value.command))
+        self.machine.execute(proposer, command)
     }
 
     pub fn stale_get(&self, key: &str) -> Option<&str> {
-        self.state.values.get(key).map(String::as_str)
+        self.machine.state().values.get(key).map(String::as_str)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meerkat_log::{ApplicationEvent, ApplicationHost};
     use std::collections::HashMap as StdHashMap;
+
+    #[test]
+    fn multiple_kv_applications_share_an_arbitrary_event_log() {
+        let mut host = ApplicationHost::default();
+        host.register("control-a", KvApplication::default())
+            .unwrap();
+        host.register("control-b", KvApplication::default())
+            .unwrap();
+        let mut machine = ReplicatedStateMachine::new([1, 2, 3], Some(1), host);
+
+        let put = serde_json::to_vec(&Command::Put {
+            key: "placement/model".into(),
+            value: "region-a".into(),
+        })
+        .unwrap();
+        let written = machine
+            .execute(
+                1,
+                ApplicationEvent {
+                    application: "control-a".into(),
+                    payload: put,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<CommandResult>(&written).unwrap(),
+            CommandResult::Written
+        );
+
+        let get = serde_json::to_vec(&Command::Get {
+            key: "placement/model".into(),
+        })
+        .unwrap();
+        let isolated = machine
+            .execute(
+                1,
+                ApplicationEvent {
+                    application: "control-b".into(),
+                    payload: get.clone(),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<CommandResult>(&isolated).unwrap(),
+            CommandResult::Value(None)
+        );
+
+        let snapshot = machine.snapshot().unwrap();
+        machine
+            .execute(
+                1,
+                ApplicationEvent {
+                    application: "control-a".into(),
+                    payload: serde_json::to_vec(&Command::Put {
+                        key: "placement/model".into(),
+                        value: "changed".into(),
+                    })
+                    .unwrap(),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        machine.install_snapshot(&snapshot).unwrap();
+        let restored = machine
+            .execute(
+                1,
+                ApplicationEvent {
+                    application: "control-a".into(),
+                    payload: get,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<CommandResult>(&restored).unwrap(),
+            CommandResult::Value(Some("region-a".into()))
+        );
+    }
 
     #[test]
     fn put_get_and_cas_go_through_the_log() {

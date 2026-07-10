@@ -6,4 +6,4 @@ license.workspace = true
 
 [dependencies]
 quepaxa-core = { path = "../quepaxa-core" }
-
+serde = { version = "1", features = ["derive"] }

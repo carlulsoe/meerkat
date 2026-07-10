@@ -990,6 +990,7 @@ dependencies = [
  "meerkat-log",
  "quepaxa-core",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -997,6 +998,7 @@ name = "meerkat-log"
 version = "0.1.0"
 dependencies = [
  "quepaxa-core",
+ "serde",
 ]
 
 [[package]]

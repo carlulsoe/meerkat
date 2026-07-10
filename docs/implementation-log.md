@@ -30,6 +30,7 @@ Status:
   - [x] P5a: Atomic KV transactions with CAS-guarded rollback semantics.
   - [x] P5b: Lease inspection and lease-guarded KV writes with rollback semantics.
   - [x] P5c: Model-based serializability coverage for KV, leases, transactions, and request IDs.
+  - [x] P5d: Application-neutral replicated state-machine SDK and multi-application host with KV adapter.
 - [x] P6: Membership reconfiguration, bootstrap/join/remove flows, and automatic placement.
   - [x] P6a: Static cluster manifest bootstrap with placement metadata.
   - [x] P6b: Validated manifest join/remove/leader workflows with atomic persistence.
@@ -366,6 +367,37 @@ Review:
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Accepted P2 finding: `--force` compared raw path spellings and could overwrite the allowed-location input through an equivalent or symlinked output path. Fixed by comparing canonical filesystem identities (or a canonical parent plus filename for new output) and added alias regressions.
 - Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.86`).
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-10 - FV8b: Application-Neutral Replicated State Machines
+
+Scope:
+
+- Added a generic `StateMachine` contract and `ReplicatedStateMachine` driver that applies only consensus-decided event values.
+- Added serializable opaque `ApplicationEvent` and deterministic `ApplicationSnapshot` envelopes.
+- Added a cloneable named `ApplicationHost` that routes multiple application types, rejects empty/duplicate/unknown names, and uses copy-on-write application dispatch so failed events cannot partially mutate state.
+- Made multi-application restore atomic by validating exact application sets and restoring into a cloned host before commit.
+- Implemented the state-machine contract for `KvState`, refactored `KvStore` through the generic driver, and added a JSON `KvApplication` command/result/snapshot adapter.
+- Exercised two isolated KV applications through one replicated arbitrary-event log and restored their hosted snapshots.
+- Documented that the SDK is application-neutral while the shipped HTTP/CLI surface remains the built-in KV adapter rather than a dynamic code loader.
+
+Proof:
+
+- `cargo fmt --all -- --check`
+- `cargo test -p meerkat-log -p meerkat-kv` (18 focused unit tests passed)
+- `cargo test -p meerkat-kv multiple_kv_applications_share_an_arbitrary_event_log -- --nocapture`
+- `cargo test` (workspace: 137 unit tests and all doc tests passed)
+- `scripts/verify-formal.sh` (6/6 harnesses successful; every cover property satisfied)
+- `scripts/live-test.sh` (three-node live test passed)
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Accepted P2 finding: a public `state_mut` accessor allowed callers to bypass the decided log and directly mutate replicated state. Removed the escape hatch and replaced it with a narrow `SnapshotStateMachine` capture/install recovery contract; the multi-KV test now performs every normal mutation through decided events.
+- Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.84`).
 
 Commit:
 

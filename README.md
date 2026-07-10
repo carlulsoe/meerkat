@@ -5,8 +5,8 @@ A Rust implementation path for a production-ready, Meerkat-style replicated data
 The repository is intentionally starting from a small runnable slice, but the target boundary is the complete database system described by the QuePaxa paper and the Cloudflare Meerkat introduction:
 
 - `quepaxa-core`: proposal types, interval summary register, recorders, and a deterministic one-slot proposer.
-- `meerkat-log`: a slot-ordered decided log over the in-memory core.
-- `meerkat-kv`: a compact key-value and lease state machine applied from log entries.
+- `meerkat-log`: a generic slot-ordered decided log, replicated state-machine driver, and named application host for opaque events.
+- `meerkat-kv`: a compact key-value and lease state machine plus a JSON application adapter applied from log entries.
 - `meerkat-node`: a runnable HTTP node and CLI client with quorum recorder RPCs, client commands, stale reads, and optional local durability.
 
 Production readiness means the implementation must support the full QuePaxa protocol shape, a durable replicated log, transactional KV and leases, automated catch-up, snapshots and compaction, membership reconfiguration, cluster/bootstrap operations, placement-aware deployment, production identity and TLS, observability, operational recovery procedures, and layered verification. Progress toward that boundary is tracked in `docs/implementation-log.md`.
@@ -29,6 +29,7 @@ The implemented core follows the concrete QuePaxa shape from the paper:
 - proposers pipeline up to eight independent consensus slots. Batch draining continues while earlier slots are in flight; atomic slot reservation prevents collisions, and the state machine buffers out-of-order decisions until the contiguous prefix is available.
 - nodes expose peer-only decided-log batches through `/decisions/{from}` and perform periodic plus pre-proposal catch-up from peers, allowing restarted or lagging nodes to pull missed applied or pending decisions without waiting for the next local write.
 - normal `get` operations are replicated log commands: they wait for all lower decided slots to apply and therefore observe every write ordered before them. `stale-get` is the explicitly weaker local-only API and may omit writes that the contacted replica has not caught up.
+- the replicated-log layer is application-neutral: `StateMachine` binds any ordered event/output types, while `ApplicationHost` routes opaque byte events to multiple named applications and snapshots/restores them atomically. The shipped `KvApplication` adapter serializes the existing transactional KV/lease commands and results as JSON; the node CLI remains the built-in KV-facing adapter.
 - nodes can bootstrap from a shared cluster manifest with static membership and a configured fast-path leader. Given a manifest of developer-allowed locations, `cluster-plan-placement` automatically selects an odd replica set that spreads members across regions and zones and retains quorum after any single selected-zone loss. Secrets, signing keys, and TLS material stay outside the manifest and are supplied through CLI flags or environment variables.
 
 ## Run A Local Cluster

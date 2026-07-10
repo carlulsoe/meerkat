@@ -101,6 +101,12 @@ The placement planner accepts only operator-approved manifest locations with exp
 
 The planner computes majority size and the maximum replica faults tolerated, reports region and zone diversity, and refuses a plan unless quorum remains after removal of every individual selected zone. Focused tests require a three-replica plan to span three allowed regions/zones, preserve its selected leader, and reject even replica counts and an allowed set confined to one zone. This establishes deterministic fault-domain placement from allowed locations; it does not claim live latency-optimal placement.
 
+### Application-Neutral Log Integration
+
+`meerkat-log::StateMachine` separates consensus ordering from application event and output types, and `ReplicatedStateMachine` applies only the event returned by the decided log entry. It exposes immutable state inspection but no general mutable-state accessor; recovery is narrowed to the explicit `SnapshotStateMachine` capture/install contract. `ApplicationHost` provides the blog's arbitrary-event/multiple-application boundary: an `ApplicationEvent` carries a stable application name plus opaque bytes, and registered cloneable applications receive only their own payloads. Application errors use copy-on-write dispatch so a failed event cannot partially mutate hosted state.
+
+The host snapshots every named application in deterministic name order and restores through a cloned candidate, rejecting mismatched application sets and leaving live state unchanged if any restore fails. `KvState` implements the typed state-machine contract, `KvStore` executes through the generic driver, and `KvApplication` provides JSON command/result/snapshot encoding for the existing transactional KV and lease implementation. Tests drive two isolated KV applications through one replicated arbitrary-event log and verify snapshot rollback. This is an in-process application SDK boundary; the shipped HTTP/CLI adapter intentionally exposes the built-in KV application rather than dynamic code loading.
+
 ## Tool Notes
 
 - Kani is the best current fit for this repo's bounded Rust core checks. Keep harnesses small and avoid pulling async/networking code into Kani.
