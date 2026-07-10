@@ -13,16 +13,16 @@ Milestone gate:
 Status:
 
 - [x] P0: Replace the MVP boundary with the production target and create this completion ledger.
-- [ ] P1: Production QuePaxa priorities and hedging scheduler.
+- [x] P1: Production QuePaxa priorities and hedging scheduler.
   - [x] P1a: Runtime OS-backed priorities and explicit client hedge-delay scheduling.
   - [x] P1b: Server-side hedged proposer activation.
-- [ ] P2: Adaptive leader and hedging optimization.
+- [x] P2: Adaptive leader and hedging optimization.
   - [x] P2a: In-memory adaptive server-side hedge ordering from observed proposer outcomes.
-- [ ] P3: Durable replicated log catch-up, anti-entropy, pipelining, and automatic batching.
+- [x] P3: Durable replicated log catch-up, anti-entropy, pipelining, and automatic batching.
   - [x] P3a: Peer-only decided-log catch-up batches and on-proposal catch-up.
   - [x] P3b: Background anti-entropy catch-up loop.
   - [x] P3c: Bounded automatic client-command batching.
-- [ ] P4: Snapshots, compaction, log garbage collection, and recovery hardening.
+- [x] P4: Snapshots, compaction, log garbage collection, and recovery hardening.
   - [x] P4a: Durable node snapshots and command-log compaction after snapshot install.
   - [x] P4b: Checksummed durable snapshots and log frames with corruption detection.
   - [x] P4c: Recorder-log garbage collection after snapshots.
@@ -39,7 +39,7 @@ Status:
   - [x] P6e: Runtime member-set manifest adoption with pre-provisioned peer identity.
   - [x] P6f: Generation-fenced peer replication RPCs.
   - [x] P6g: Automatic fault-domain-aware placement from developer-allowed locations.
-- [ ] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
+- [x] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
   - [x] P7a: Configured node identity binding for peer-only RPCs.
   - [x] P7b: HMAC-signed peer RPCs with timestamp replay window.
   - [x] P7c: Peer signing key rotation keyrings.
@@ -53,10 +53,10 @@ Status:
   - [x] P8d: Manifest-based cluster status checks.
   - [x] P8e: Operational doctor command and runbook.
   - [x] P8f: Request tracing documentation and observability closeout.
-- [ ] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
+- [x] P9: Higher-level protocol model, expanded simulation/property tests, and production verification report.
   - [x] P9a: Bounded one-slot model and generated deterministic fault schedules.
   - [x] P9b: Reproducible scale/fault evaluation through 50 replicas and explicit five-region latency model.
-  - [ ] P9c: Final claim-to-evidence reconciliation report.
+  - [x] P9c: Final claim-to-evidence reconciliation report.
 
 ## 2026-07-10 - FV1: Non-Vacuous Kani Proofs And Shared KV Transitions
 
@@ -431,6 +431,35 @@ Review:
 
 - Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
 - Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.84`).
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-10 - FV9: Final Claim-To-Evidence Reconciliation
+
+Scope:
+
+- Audited the QuePaxa paper and Cloudflare blog claims against implementation symbols, formal/model checks, deterministic simulation, and live integration evidence.
+- Added a claim matrix classifying closed implementation evidence, bounded/model limitations, and external deployment validation without inflating synthetic results into benchmarks.
+- Reconciled stale parent roadmap boxes whose complete sub-milestones were already committed.
+- Replaced the obsolete “future higher-level model” boundary with the actual bounded model/generated/scale/live evidence and its precise finite limits.
+- Added `scripts/verify-all.sh` as the single formatting, workspace, formal-cover, live-cluster, and deterministic-report gate.
+
+Proof:
+
+- `scripts/verify-all.sh`
+  - `cargo fmt --all -- --check`
+  - `cargo test` (workspace: 138 unit tests and all doc tests passed)
+  - `scripts/verify-formal.sh` (6/6 harnesses successful; every cover property satisfied)
+  - `scripts/live-test.sh` (three-node durable/reconfiguration/restart live test passed)
+  - `scripts/evaluate-global.sh` (non-empty deterministic JSON report generated)
+- `rg -n '\[ \]' README.md docs crates scripts --glob '!docs/sources/*'` (no unchecked in-repository ledger items)
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.83`).
 
 Commit:
 

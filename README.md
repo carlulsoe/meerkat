@@ -11,6 +11,8 @@ The repository is intentionally starting from a small runnable slice, but the ta
 
 Production readiness means the implementation must support the full QuePaxa protocol shape, a durable replicated log, transactional KV and leases, automated catch-up, snapshots and compaction, membership reconfiguration, cluster/bootstrap operations, placement-aware deployment, production identity and TLS, observability, operational recovery procedures, and layered verification. Progress toward that boundary is tracked in `docs/implementation-log.md`.
 
+The reconciled source-claim matrix is in `docs/verification/claim-evidence.md`. It identifies what is implemented, what has bounded/formal/model/live evidence, and what still requires external multi-region deployment validation.
+
 ## Current Slice
 
 The implemented core follows the concrete QuePaxa shape from the paper:
@@ -40,6 +42,7 @@ Build and run the automated proof:
 ```bash
 scripts/live-test.sh
 scripts/evaluate-global.sh
+scripts/verify-all.sh
 ```
 
 Start three nodes manually:

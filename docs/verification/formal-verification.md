@@ -1,6 +1,6 @@
 # Formal Verification
 
-This project uses layered verification. The current executable checks are Kani proof harnesses over the Rust core and state machine; broader protocol checks should stay in the deterministic simulator or a separate protocol model before the networking layer grows further.
+This project uses layered verification. The executable checks combine Kani proof harnesses over production Rust transitions, a bounded one-slot protocol model, deterministic generated fault schedules, live HTTP/storage integration, and claim-scoped scale/latency evaluation. The final source reconciliation is in [claim-evidence.md](claim-evidence.md).
 
 Run the current Rust harnesses:
 
@@ -124,4 +124,4 @@ Its latency half uses a serialized symmetric synthetic RTT matrix for the paper'
 
 ## Boundaries
 
-Kani gives bounded model checking, not unbounded proof of the full distributed system. The live HTTP node, storage, transport failures, authentication, and operational behavior still need tests, simulation, review, and eventually a higher-level protocol model.
+Kani and the one-slot model give bounded model checking, not an unbounded proof of the full distributed system. Generated schedules and 3–50 replica scenarios broaden executions but remain finite. The live test exercises HTTP, durable storage, authentication, restart, reconfiguration, and majority behavior on one machine; it is not a real multi-region deployment. The synthetic RTT report is not a benchmark. Unbounded protocol proof, independent verification, and measured production-WAN evidence remain external validation boundaries rather than claims made by this repository.
