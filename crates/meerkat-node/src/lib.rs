@@ -5034,6 +5034,151 @@ mod tests {
     }
 
     #[test]
+    fn every_small_delivery_permutation_applies_in_slot_order() {
+        const ORDERS: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let decisions = [
+            (
+                0,
+                Command::Put {
+                    key: "ordered".into(),
+                    value: "first".into(),
+                },
+            ),
+            (
+                1,
+                Command::Put {
+                    key: "ordered".into(),
+                    value: "second".into(),
+                },
+            ),
+            (
+                2,
+                Command::Get {
+                    key: "ordered".into(),
+                },
+            ),
+        ];
+
+        for order in ORDERS {
+            let mut state = empty_node_state();
+            for index in order {
+                let (slot, command) = &decisions[index];
+                state.apply_decision(*slot, command.clone()).unwrap();
+            }
+
+            assert_eq!(state.next_apply, 3, "delivery order {order:?}");
+            assert!(state.decided.is_empty(), "delivery order {order:?}");
+            assert_eq!(
+                state.applied_results.get(&2),
+                Some(&CommandResult::Value(Some("second".into()))),
+                "delivery order {order:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_request_id_across_slots_does_not_repeat_a_write() {
+        let mut state = empty_node_state();
+        let request = Command::Request {
+            id: RequestId("retry".into()),
+            command: Box::new(Command::CompareAndSwap {
+                key: "idempotent".into(),
+                expected: None,
+                value: "once".into(),
+            }),
+        };
+
+        let first = state.apply_decision(0, request.clone()).unwrap();
+        state
+            .apply_decision(
+                1,
+                Command::Put {
+                    key: "idempotent".into(),
+                    value: "later".into(),
+                },
+            )
+            .unwrap();
+        let retried = state.apply_decision(2, request).unwrap();
+
+        assert_eq!(retried, first);
+        assert_eq!(state.kv.stale_value("idempotent"), Some("later"));
+    }
+
+    #[tokio::test]
+    async fn linearizable_read_waits_for_a_prior_gap_before_returning() {
+        let state = single_peer_state();
+        assert_eq!(
+            state
+                .apply_local(ApplyRequest {
+                    slot: 1,
+                    command: Command::Get {
+                        key: "linearizable".into(),
+                    },
+                })
+                .await
+                .unwrap(),
+            CommandResult::Pending { slot: 1 }
+        );
+
+        let waiter = {
+            let state = state.clone();
+            tokio::spawn(async move { state.wait_for_applied_result(1).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished(), "read returned before the gap closed");
+
+        state
+            .apply_local(ApplyRequest {
+                slot: 0,
+                command: Command::Put {
+                    key: "linearizable".into(),
+                    value: "visible".into(),
+                },
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            waiter.await.unwrap().unwrap(),
+            CommandResult::Value(Some("visible".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn client_get_is_a_replicated_read_after_prior_write() {
+        let state = single_peer_state();
+        let written = state
+            .propose_client_command(
+                RequestId("write".into()),
+                Command::Put {
+                    key: "linearizable".into(),
+                    value: "visible".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let read = state
+            .propose_client_command(
+                RequestId("read".into()),
+                Command::Get {
+                    key: "linearizable".into(),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(read.slot > written.slot);
+        assert_eq!(read.result, CommandResult::Value(Some("visible".into())));
+    }
+
+    #[test]
     fn decisions_since_exports_applied_and_pending_decisions() {
         let mut state = empty_node_state();
         let applied = Command::Put {

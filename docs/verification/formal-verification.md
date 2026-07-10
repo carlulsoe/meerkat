@@ -51,11 +51,15 @@ A deterministic generated-schedule test runs 256 reproducible seeds with 24 faul
 
 The generator prints its seed on a failure, making every counterexample directly reproducible. These tests explore substantially more schedules than hand-written examples, but they remain bounded testing rather than exhaustive proof over arbitrary executions.
 
-The next high-value checks are:
+### Ordered Application, Idempotency, And Reads
 
-- `meerkat-log`: learned decisions apply in slot order and do not skip pending gaps.
-- `meerkat-kv`: request IDs make duplicate client writes idempotent.
-- `meerkat-node`: persistence replay preserves recorder state and applied command state across restart. This may stay as deterministic integration testing rather than Kani.
+The production node buffers learned decisions by slot and applies only the contiguous prefix beginning at `next_apply`. Tests deliver a three-slot write/write/read history in all six permutations and require the same sequential result, an empty pending map, and a cursor advanced through every slot. Conflicting decisions are rejected for both pending and already-applied slots.
+
+Request-ID tests cover retries in different log slots and require the original result without repeating the state change. This guarantee is scoped to the documented retained 1,024-slot history window; reusing an expired ID is unsupported.
+
+Normal client `get` is a replicated command, not a local read. A client-path test requires a completed write to occupy an earlier slot than a subsequent read and requires that read to observe the write. A gap test places the read in a future slot, proves the result waiter remains blocked, closes the earlier gap with a write, and then requires the read to return the written value. The separately named `stale-get` endpoint intentionally bypasses consensus and provides no linearizability guarantee.
+
+The next high-value check is persistence replay of recorder state and applied command state across restart, including snapshot and compaction boundaries. This may stay as deterministic integration testing rather than Kani.
 
 ## Tool Notes
 

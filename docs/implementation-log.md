@@ -139,6 +139,35 @@ Commit:
 
 - Landed in the milestone commit containing this log entry.
 
+## 2026-07-10 - FV4: Ordered Application, Idempotency, And Linearizable Reads
+
+Scope:
+
+- Exercised the production node apply path with every permutation of a three-slot write/write/read history and required identical in-order state and read results.
+- Verified that future decisions remain pending until gaps close and that the apply cursor drains the entire contiguous prefix.
+- Added node/log integration coverage proving a repeated request ID in a later slot returns its original CAS result without repeating the write inside the documented retention window.
+- Added a read-gap test proving a replicated read waiter cannot return before an earlier missing write applies, then observes that write after the gap closes.
+- Added a client-path test proving a completed write precedes a subsequent replicated `get` slot and is visible to that read.
+- Documented the linearizable replicated-read path, explicitly weaker `stale-get` path, and bounded request-ID retention contract.
+
+Proof:
+
+- `cargo fmt --all`
+- `cargo fmt --check`
+- `cargo test -p meerkat-node --lib -- --nocapture` (69 tests passed)
+- `cargo test` (workspace: 110 unit tests and all doc tests passed)
+- `scripts/verify-formal.sh` (all harnesses successful; every reported cover property satisfied)
+- `scripts/live-test.sh` (three-node live test passed)
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.89`).
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
 ## 2026-07-09 - P0: Production Target Ledger
 
 Scope:

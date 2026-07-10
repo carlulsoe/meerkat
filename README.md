@@ -25,6 +25,7 @@ The implemented core follows the concrete QuePaxa shape from the paper:
 - client and server-side hedging use a 25ms delayed-activation schedule by default. `--hedge-delay-ms` changes the delay, and `--hedge-delay-ms 0` activates all hedges at once. A node that receives `/command` starts from leader, local, then configured-peer order through a peer-only `/command/local` endpoint, then adapts later schedules from observed proposer latency and failures. This is intentionally paired with request IDs so duplicate proposals are safe.
 - each proposer coalesces concurrent local client commands for a short bounded window into a single replicated `Batch` slot, while each caller still receives its own request-id scoped result.
 - nodes expose peer-only decided-log batches through `/decisions/{from}` and perform periodic plus pre-proposal catch-up from peers, allowing restarted or lagging nodes to pull missed applied or pending decisions without waiting for the next local write.
+- normal `get` operations are replicated log commands: they wait for all lower decided slots to apply and therefore observe every write ordered before them. `stale-get` is the explicitly weaker local-only API and may omit writes that the contacted replica has not caught up.
 - nodes can bootstrap from a shared cluster manifest with static membership, a configured fast-path leader, and placement metadata for future policy hooks. Secrets, signing keys, and TLS material stay outside the manifest and are supplied through CLI flags or environment variables.
 
 ## Run A Local Cluster
