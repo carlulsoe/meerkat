@@ -294,6 +294,49 @@ Commit:
 
 - Landed in the milestone commit containing this log entry.
 
+## 2026-07-10 - FV7c: Compact Batch-ID Consensus And Fetch-On-Miss
+
+Scope:
+
+- Added SHA-256 `BatchId` values and a consensus-value layer that keeps ordinary commands inline while replacing automatic batch contents with compact IDs.
+- Added signed, generation-fenced batch store/fetch endpoints and concurrent pre-consensus dissemination to a remote quorum.
+- Required recorders missing proposed batch content to fetch it from the signed proposer, verify the requested ID, recompute the content hash, and store it before recording.
+- Added peer-racing resolution when a proposer catches up to a decided batch ID absent from its local cache.
+- Kept full commands in apply/catch-up durability, persisted validated batch content in snapshots, and reconstructed content while replaying command logs.
+- Added backward-compatible deserialization for legacy recorder logs containing raw `Command` proposal values.
+- Coupled validated batch content to each durable recorder-log ID entry before acknowledging the recorder mutation, ensuring a crash before apply/snapshot cannot orphan an ID.
+- Required a proposer to resolve adopted batch IDs before re-proposal, so the next recorder can fetch the content from its immediate signed sender.
+- Bounded cached batch content to active proposals, unapplied recorder references, pending decisions, and retained applied history.
+- Applied compact-ID consensus to explicit request-wrapped client batches as well as automatically formed batches.
+- Included batch-dissemination envelope size in peer request-budget calculations.
+- Added compact-wire-size, hash-tamper, real fetch-on-miss, snapshot-recovery, and legacy-replay tests.
+
+Proof:
+
+- `cargo fmt --all`
+- `cargo test -p meerkat-node batch_ -- --nocapture` (4 focused tests passed before the snapshot/legacy additions)
+- `cargo test -p meerkat-node --lib` (84 tests passed)
+- `cargo test -p meerkat-node recorder_log -- --nocapture` (2 tests passed after the review fix)
+- `cargo test -p meerkat-node --lib` (85 tests passed after the review fix)
+- `cargo test` (workspace: 125 unit tests and all doc tests passed before review)
+- `scripts/verify-formal.sh` (all harnesses successful; every reported cover property satisfied)
+- `scripts/live-test.sh` (three-node live test passed with automatic batch-ID consensus)
+- Post-review rerun: `cargo test` (workspace: 126 unit tests and all doc tests passed), `scripts/verify-formal.sh` (all harnesses and covers successful), and `scripts/live-test.sh` (three-node live test passed).
+- Final post-fix rerun: `cargo fmt --all -- --check`; `cargo test` (workspace: 130 unit tests and all doc tests passed); `scripts/verify-formal.sh` (6/6 harnesses successful and every cover property satisfied); `scripts/live-test.sh` (three-node live test passed, including explicit client batch-ID consensus).
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Accepted P1 finding: compact batch IDs were durable in the recorder log before their in-memory content necessarily reached apply/snapshot, so a crash could orphan a recorded ID. Fixed by writing validated content in the durable-only recorder envelope before acknowledging the mutation and added a pre-apply crash/recovery regression.
+- Accepted P1 finding: an adopted batch ID could be re-proposed before the adopter fetched its content, leaving downstream recorders unable to fetch from their immediate sender. Fixed by resolving every adopted ID before re-proposal and added a signed two-node adoption regression.
+- Accepted P2 finding: validated batch content had no pruning path and could grow without bound. Fixed by retaining only active, unapplied-recorder, pending-decision, and bounded applied-history references and added a cache-bound regression.
+- Accepted P1 finding: pre-FV7c snapshots decode without a batch cache even when retained history contains batches, so an upgraded node could synthesize IDs it could not serve. Fixed by validating and rebuilding the cache from retained applied/pending commands during startup and snapshot installation, with a legacy-snapshot regression.
+- Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.82`).
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
 ## 2026-07-09 - P0: Production Target Ledger
 
 Scope:

@@ -87,6 +87,14 @@ The client batcher launches consensus for later batches without waiting for earl
 
 A pipeline regression acquires every proposal permit to hold consensus instances before slot reservation, submits 17 concurrent commands (one more than the 16-command batch cap), and requires the queue to drain into two proposal tasks while both remain blocked. After releasing permits, all commands must complete successfully in exactly two distinct slots. This distinguishes real pipeline draining from sequential batching while preserving a deterministic concurrency bound.
 
+### Compact Batch-ID Consensus
+
+Automatic `Command::Batch` values and explicit client batches wrapped in `Command::Request` are serialized canonically and identified by SHA-256. The proposer stores and concurrently disseminates full `BatchContent` to a remote quorum through a signed, generation-fenced endpoint before entering consensus. Recorder proposals contain `ConsensusValue::Batch(BatchId)` only; non-batch commands remain inline.
+
+Before replying to an ID proposal, a recorder checks its content cache. On a miss it performs a signed fetch from the proposing peer, requires the returned ID to match the request, recomputes the hash over the command, and only then records the proposal. The durable recorder-log envelope couples every recorded batch ID with its validated content before the recorder mutation is acknowledged, closing the crash window before decision/application. A proposer resolves any adopted ID before re-proposing it and races fetches across configured peers when content is absent locally. Apply and catch-up traffic retain full commands, and snapshots persist the validated content cache so an installed ID remains resolvable after restart. Startup and remote snapshot installation validate cached hashes and rebuild missing entries from retained applied/pending commands, preserving rolling-upgrade compatibility with snapshots written before the cache field existed. Cache retention is bounded to active proposals, unapplied recorder references, pending decisions, and retained applied history. Legacy recorder logs containing raw command values deserialize as inline consensus values.
+
+Tests require ID-only record requests for automatic and request-wrapped explicit batches to be at least eight times smaller than representative batches and contain none of their payload, reject a modified hash, exercise a real two-node fetch-on-miss exchange before the recorder replies, make an adopter fetch an unknown ID before re-proposal, recover content from a recorder-only crash before apply, bound the cache across retained history, preserve content through current and legacy snapshot recovery, and replay the legacy recorder-log representation.
+
 ## Tool Notes
 
 - Kani is the best current fit for this repo's bounded Rust core checks. Keep harnesses small and avoid pulling async/networking code into Kani.

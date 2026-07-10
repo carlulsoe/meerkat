@@ -28,9 +28,9 @@ use reqwest::Client;
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig};
 use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, Mutex, Semaphore};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
@@ -81,6 +81,39 @@ pub struct ClusterManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leader: Option<NodeId>,
     pub members: Vec<ClusterMember>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct BatchId(String);
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum ConsensusValue {
+    Command(Command),
+    Batch(BatchId),
+}
+
+#[derive(Deserialize)]
+enum TaggedConsensusValue {
+    Command(Command),
+    Batch(BatchId),
+}
+
+impl<'de> Deserialize<'de> for ConsensusValue {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if let Ok(tagged) = serde_json::from_value::<TaggedConsensusValue>(value.clone()) {
+            return Ok(match tagged {
+                TaggedConsensusValue::Command(command) => Self::Command(command),
+                TaggedConsensusValue::Batch(id) => Self::Batch(id),
+            });
+        }
+        serde_json::from_value::<Command>(value)
+            .map(Self::Command)
+            .map_err(D::Error::custom)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -142,8 +175,11 @@ type ClientBatchResult = std::result::Result<ClientResponse, String>;
 
 #[derive(Clone, Debug)]
 struct NodeState {
-    recorder: Recorder<Command>,
+    recorder: Recorder<ConsensusValue>,
     kv: KvState,
+    batch_contents: HashMap<BatchId, Command>,
+    active_batch_ids: HashSet<BatchId>,
+    recorded_batch_ids: HashMap<BatchId, Slot>,
     decided: BTreeMap<Slot, Command>,
     applied_commands: BTreeMap<Slot, Command>,
     applied_results: BTreeMap<Slot, CommandResult>,
@@ -180,7 +216,15 @@ struct HedgePeerStats {
 pub struct RecordRequest {
     pub slot: Slot,
     pub step: Step,
-    pub proposal: Proposal<Command>,
+    pub proposal: Proposal<ConsensusValue>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct DurableRecordRequest {
+    #[serde(flatten)]
+    request: RecordRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch_content: Option<BatchContent>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -205,6 +249,26 @@ struct PeerClientCommand {
     priority_leader: bool,
     #[serde(flatten)]
     request: ClientCommand,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct BatchContent {
+    id: BatchId,
+    command: Command,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct PeerBatchContent {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    cluster_generation: u64,
+    content: BatchContent,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct BatchFetchRequest {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    cluster_generation: u64,
+    id: BatchId,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -328,6 +392,8 @@ pub struct NodeSnapshot {
     next_apply: Slot,
     next_propose: Slot,
     kv: KvState,
+    #[serde(default)]
+    batch_contents: HashMap<BatchId, Command>,
     decided: BTreeMap<Slot, Command>,
     applied_commands: BTreeMap<Slot, Command>,
     applied_results: BTreeMap<Slot, CommandResult>,
@@ -373,6 +439,11 @@ impl AppState {
             .route("/ready", get(ready))
             .route("/metrics", get(metrics))
             .route("/record", limited(post(record), max_peer_request_bytes))
+            .route("/batch", limited(post(store_batch), max_peer_request_bytes))
+            .route(
+                "/batch/fetch",
+                limited(post(fetch_batch), max_peer_request_bytes),
+            )
             .route("/command", limited(post(command), max_client_request_bytes))
             .route(
                 "/command/local",
@@ -585,7 +656,7 @@ impl AppState {
         })
     }
 
-    async fn record_local(&self, request: RecordRequest) -> Result<RecordReply<Command>> {
+    async fn record_local(&self, request: RecordRequest) -> Result<RecordReply<ConsensusValue>> {
         let config = self.config();
         let mut state = self.inner.lock().await;
         if request.slot < state.next_apply {
@@ -596,7 +667,11 @@ impl AppState {
                 .ok_or_else(|| {
                     anyhow!("slot {} is already applied but unavailable", request.slot)
                 })?;
-            let proposal = Proposal::new(HIGHEST_PRIORITY, config.id, command);
+            let proposal = Proposal::new(
+                HIGHEST_PRIORITY,
+                config.id,
+                consensus_value_for_command(&command)?,
+            );
             return Ok(RecordReply {
                 recorder: config.id,
                 step: request.step,
@@ -987,12 +1062,216 @@ impl AppState {
         slot
     }
 
+    async fn prepare_consensus_value(&self, command: Command) -> Result<ConsensusValue> {
+        let value = consensus_value_for_command(&command)?;
+        if let ConsensusValue::Batch(id) = &value {
+            let content = BatchContent {
+                id: id.clone(),
+                command,
+            };
+            self.store_batch_content(content.clone()).await?;
+            self.inner.lock().await.active_batch_ids.insert(id.clone());
+            if let Err(error) = self.disseminate_batch(content).await {
+                let mut state = self.inner.lock().await;
+                state.active_batch_ids.remove(id);
+                state.prune_batch_contents();
+                return Err(error);
+            }
+        }
+        Ok(value)
+    }
+
+    async fn store_batch_content(&self, content: BatchContent) -> Result<()> {
+        validate_batch_content(&content)?;
+        let mut state = self.inner.lock().await;
+        if let Some(existing) = state.batch_contents.get(&content.id) {
+            if existing != &content.command {
+                bail!("conflicting content for batch {}", content.id.0);
+            }
+            return Ok(());
+        }
+        state.batch_contents.insert(content.id, content.command);
+        Ok(())
+    }
+
+    async fn disseminate_batch(&self, content: BatchContent) -> Result<()> {
+        let config = self.config();
+        let required_remote = quorum_size(config.peers.len()).saturating_sub(1);
+        if required_remote == 0 {
+            return Ok(());
+        }
+        let mut pending = FuturesUnordered::new();
+        for peer in config.peers.iter().filter(|peer| peer.id != config.id) {
+            let client = self.client.clone();
+            let url = peer.url.clone();
+            let token = config.cluster_token.clone();
+            let signing_key = config.node_signing_key.clone();
+            let sender = config.id;
+            let request = PeerBatchContent {
+                cluster_generation: config.cluster_generation,
+                content: content.clone(),
+            };
+            pending.push(async move {
+                signed_json_request(
+                    &client,
+                    reqwest::Method::POST,
+                    &url,
+                    "/batch",
+                    PeerRequestAuth {
+                        token: &token,
+                        sender,
+                        signing_key: &signing_key,
+                    },
+                    &request,
+                )
+                .await?
+                .error_for_status()
+                .context("store batch on peer")?;
+                Ok::<_, anyhow::Error>(())
+            });
+        }
+
+        let mut stored = 0;
+        let mut errors = Vec::new();
+        while let Some(result) = pending.next().await {
+            match result {
+                Ok(()) => {
+                    stored += 1;
+                    if stored >= required_remote {
+                        return Ok(());
+                    }
+                }
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        bail!(
+            "stored batch {} on {stored} remote peers, need {required_remote}: {}",
+            content.id.0,
+            errors.join("; ")
+        )
+    }
+
+    async fn ensure_batch_content(&self, id: &BatchId, sender: NodeId) -> Result<()> {
+        if self.inner.lock().await.batch_contents.contains_key(id) {
+            return Ok(());
+        }
+        let content = self.fetch_batch_content(id, sender).await?;
+        self.store_batch_content(content).await
+    }
+
+    async fn fetch_batch_content(&self, id: &BatchId, sender: NodeId) -> Result<BatchContent> {
+        let config = self.config();
+        let peer = config
+            .peers
+            .iter()
+            .find(|peer| peer.id == sender)
+            .ok_or_else(|| anyhow!("unknown batch source node {sender}"))?;
+        let request = BatchFetchRequest {
+            cluster_generation: config.cluster_generation,
+            id: id.clone(),
+        };
+        let response = signed_json_request(
+            &self.client,
+            reqwest::Method::POST,
+            &peer.url,
+            "/batch/fetch",
+            PeerRequestAuth {
+                token: &config.cluster_token,
+                sender: config.id,
+                signing_key: &config.node_signing_key,
+            },
+            &request,
+        )
+        .await?
+        .error_for_status()
+        .context("fetch missing batch content")?;
+        let content = response
+            .json::<BatchContent>()
+            .await
+            .context("decode fetched batch content")?;
+        if &content.id != id {
+            bail!(
+                "batch source returned ID {} while {} was requested",
+                content.id.0,
+                id.0
+            );
+        }
+        validate_batch_content(&content)?;
+        Ok(content)
+    }
+
+    async fn resolve_consensus_value(&self, value: &ConsensusValue) -> Result<Command> {
+        match value {
+            ConsensusValue::Command(command) => Ok(command.clone()),
+            ConsensusValue::Batch(id) => {
+                if let Some(command) = self.inner.lock().await.batch_contents.get(id).cloned() {
+                    return Ok(command);
+                }
+                let config = self.config();
+                let mut pending = FuturesUnordered::new();
+                for peer in config.peers.iter().filter(|peer| peer.id != config.id) {
+                    pending.push(self.fetch_batch_content(id, peer.id));
+                }
+                let mut errors = Vec::new();
+                while let Some(result) = pending.next().await {
+                    match result {
+                        Ok(content) => {
+                            let command = content.command.clone();
+                            self.store_batch_content(content).await?;
+                            return Ok(command);
+                        }
+                        Err(error) => errors.push(error.to_string()),
+                    }
+                }
+                bail!(
+                    "missing content for decided batch {}: {}",
+                    id.0,
+                    errors.join("; ")
+                )
+            }
+        }
+    }
+
     async fn propose_slot(
         &self,
         slot: Slot,
         value: Command,
         priority_leader: bool,
     ) -> Result<NetworkDecision> {
+        let consensus_value = self.prepare_consensus_value(value).await?;
+        let active_id = match &consensus_value {
+            ConsensusValue::Batch(id) => Some(id.clone()),
+            ConsensusValue::Command(_) => None,
+        };
+        let result = self
+            .propose_consensus_slot(slot, consensus_value, priority_leader)
+            .await;
+        let resolved = match result {
+            Ok(decision) => self
+                .resolve_consensus_value(&decision.value)
+                .await
+                .map(|value| NetworkDecision {
+                    slot: decision.slot,
+                    value,
+                    step: decision.step,
+                    fast_path: decision.fast_path,
+                }),
+            Err(error) => Err(error),
+        };
+        if let Some(id) = active_id {
+            let mut state = self.inner.lock().await;
+            state.active_batch_ids.remove(&id);
+            state.prune_batch_contents();
+        }
+        resolved
+    }
+
+    async fn propose_consensus_slot(
+        &self,
+        slot: Slot,
+        value: ConsensusValue,
+        priority_leader: bool,
+    ) -> Result<ConsensusDecision> {
         let mut step = FIRST_ROUND_STEP;
         let mut proposal = Proposal::new(HIGHEST_PRIORITY, self.config().id, value);
 
@@ -1008,7 +1287,7 @@ impl AppState {
                         if let Some(fast_path) =
                             unanimous_first_with_priority(&replies, HIGHEST_PRIORITY)
                         {
-                            return Ok(NetworkDecision {
+                            return Ok(ConsensusDecision {
                                 slot,
                                 value: fast_path.value,
                                 step,
@@ -1017,6 +1296,7 @@ impl AppState {
                         }
                         proposal = best_first(&replies)
                             .ok_or_else(|| anyhow!("missing phase-0 proposal at step {step}"))?;
+                        self.resolve_consensus_value(&proposal.value).await?;
                     }
                     1 => {}
                     2 => {
@@ -1024,7 +1304,7 @@ impl AppState {
                             anyhow!("missing phase-2 prior aggregate at step {step}")
                         })?;
                         if proposal == best {
-                            return Ok(NetworkDecision {
+                            return Ok(ConsensusDecision {
                                 slot,
                                 value: proposal.value,
                                 step,
@@ -1036,6 +1316,7 @@ impl AppState {
                         proposal = best_prior(&replies).ok_or_else(|| {
                             anyhow!("missing phase-3 prior aggregate at step {step}")
                         })?;
+                        self.resolve_consensus_value(&proposal.value).await?;
                     }
                     _ => unreachable!("phase is step modulo 4"),
                 }
@@ -1052,6 +1333,7 @@ impl AppState {
                     .first_current
                     .clone()
                     .ok_or_else(|| anyhow!("missing catch-up proposal at step {step}"))?;
+                self.resolve_consensus_value(&proposal.value).await?;
             } else {
                 step = step
                     .checked_add(1)
@@ -1064,16 +1346,16 @@ impl AppState {
         &self,
         slot: Slot,
         step: Step,
-        proposal: &Proposal<Command>,
+        proposal: &Proposal<ConsensusValue>,
         priority_leader: bool,
-    ) -> Result<Vec<RecordReply<Command>>> {
+    ) -> Result<Vec<RecordReply<ConsensusValue>>> {
         let config = self.config();
         let quorum = (config.peers.len() / 2) + 1;
         let mut replies = Vec::with_capacity(quorum);
         let mut seen_recorders = HashSet::with_capacity(quorum);
         let phase = step % 4;
         type RecordFuture =
-            Pin<Box<dyn Future<Output = Result<(NodeId, RecordReply<Command>)>> + Send>>;
+            Pin<Box<dyn Future<Output = Result<(NodeId, RecordReply<ConsensusValue>)>> + Send>>;
         let mut pending = FuturesUnordered::<RecordFuture>::new();
         let mut errors = Vec::new();
 
@@ -1131,7 +1413,7 @@ impl AppState {
                         bail!("record peer {peer_id} status {status}: {body}");
                     }
                     response
-                        .json::<RecordReply<Command>>()
+                        .json::<RecordReply<ConsensusValue>>()
                         .await
                         .map(|reply| (peer_id, reply))
                         .with_context(|| format!("record peer {peer_id} decode"))
@@ -1268,6 +1550,42 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_batch_command(command: &Command) -> bool {
+    match command {
+        Command::Batch { .. } => true,
+        Command::Request { command, .. } => is_batch_command(command),
+        _ => false,
+    }
+}
+
+fn batch_id(command: &Command) -> Result<BatchId> {
+    if !is_batch_command(command) {
+        bail!("batch IDs can only identify batch-bearing commands");
+    }
+    let encoded = serde_json::to_vec(command).context("encode command for batch ID")?;
+    Ok(BatchId(encode_hex(&Sha256::digest(encoded))))
+}
+
+fn consensus_value_for_command(command: &Command) -> Result<ConsensusValue> {
+    if is_batch_command(command) {
+        Ok(ConsensusValue::Batch(batch_id(command)?))
+    } else {
+        Ok(ConsensusValue::Command(command.clone()))
+    }
+}
+
+fn validate_batch_content(content: &BatchContent) -> Result<()> {
+    let expected = batch_id(&content.command)?;
+    if content.id != expected {
+        bail!(
+            "batch content hash mismatch: got {}, expected {}",
+            content.id.0,
+            expected.0
+        );
+    }
+    Ok(())
+}
+
 fn collect_request_ids(command: &Command, retained: &mut HashSet<RequestId>) {
     match command {
         Command::Request { id, command } => {
@@ -1320,7 +1638,11 @@ fn peer_command_request_bytes(command: &Command, config: &NodeConfig) -> Result<
     let record = RecordRequest {
         slot: Slot::MAX,
         step: Step::MAX,
-        proposal: Proposal::new(HIGHEST_PRIORITY, config.id, command.clone()),
+        proposal: Proposal::new(
+            HIGHEST_PRIORITY,
+            config.id,
+            consensus_value_for_command(command)?,
+        ),
     };
     let record = PeerRecordRequest {
         cluster_generation: config.cluster_generation,
@@ -1341,7 +1663,21 @@ fn peer_command_request_bytes(command: &Command, config: &NodeConfig) -> Result<
     let apply_len = serde_json::to_vec(&apply)
         .context("encode worst-case apply request for batch sizing")?
         .len();
-    Ok(record_len.max(apply_len))
+    let batch_len = if is_batch_command(command) {
+        let content = PeerBatchContent {
+            cluster_generation: config.cluster_generation,
+            content: BatchContent {
+                id: batch_id(command)?,
+                command: command.clone(),
+            },
+        };
+        serde_json::to_vec(&content)
+            .context("encode batch dissemination request for batch sizing")?
+            .len()
+    } else {
+        0
+    };
+    Ok(record_len.max(apply_len).max(batch_len))
 }
 
 impl NodeState {
@@ -1397,6 +1733,7 @@ impl NodeState {
             next_apply: self.next_apply,
             next_propose: self.next_propose,
             kv: self.kv.clone(),
+            batch_contents: self.batch_contents.clone(),
             decided: self.decided.clone(),
             applied_commands: self.applied_commands.clone(),
             applied_results: self.applied_results.clone(),
@@ -1413,7 +1750,28 @@ impl NodeState {
             .range(snapshot.next_apply..)
             .map(|(slot, command)| (*slot, command.clone()))
             .collect::<Vec<_>>();
+        let protected_batch_contents = self
+            .batch_contents
+            .iter()
+            .filter(|(id, _)| {
+                self.active_batch_ids.contains(*id) || self.recorded_batch_ids.contains_key(*id)
+            })
+            .map(|(id, command)| (id.clone(), command.clone()))
+            .collect::<Vec<_>>();
         candidate.kv = snapshot.kv;
+        candidate.batch_contents = snapshot.batch_contents;
+        for (id, command) in protected_batch_contents {
+            if let Some(existing) = candidate.batch_contents.get(&id) {
+                if existing != &command {
+                    bail!(
+                        "conflicting protected content while installing batch {}",
+                        id.0
+                    );
+                }
+            } else {
+                candidate.batch_contents.insert(id, command);
+            }
+        }
         candidate.decided = snapshot.decided;
         candidate.applied_commands = snapshot.applied_commands;
         candidate.applied_results = snapshot.applied_results;
@@ -1428,6 +1786,7 @@ impl NodeState {
                 candidate.decided.insert(slot, command);
             }
         }
+        candidate.validate_and_index_batch_contents()?;
         candidate.last_snapshot_next_apply = snapshot.next_apply;
         candidate.persisted_slots = candidate
             .applied_commands
@@ -1442,6 +1801,10 @@ impl NodeState {
     }
 
     fn apply_decision(&mut self, slot: Slot, command: Command) -> Result<CommandResult> {
+        if is_batch_command(&command) {
+            let id = batch_id(&command)?;
+            self.batch_contents.insert(id, command.clone());
+        }
         if let Some(existing) = self.applied_commands.get(&slot) {
             if existing != &command {
                 bail!("conflicting decision for already-applied slot {slot}");
@@ -1493,6 +1856,49 @@ impl NodeState {
             collect_request_ids(command, &mut retained_request_ids);
         }
         self.kv.retain_request_ids(&retained_request_ids);
+        self.prune_batch_contents();
+    }
+
+    fn prune_batch_contents(&mut self) {
+        let mut retained = self.active_batch_ids.clone();
+        self.recorded_batch_ids
+            .retain(|_, slot| *slot >= self.next_apply);
+        retained.extend(self.recorded_batch_ids.keys().cloned());
+        for command in self.applied_commands.values().chain(self.decided.values()) {
+            if is_batch_command(command) {
+                if let Ok(id) = batch_id(command) {
+                    retained.insert(id);
+                }
+            }
+        }
+        self.batch_contents.retain(|id, _| retained.contains(id));
+    }
+
+    fn validate_and_index_batch_contents(&mut self) -> Result<()> {
+        for (id, command) in &self.batch_contents {
+            validate_batch_content(&BatchContent {
+                id: id.clone(),
+                command: command.clone(),
+            })?;
+        }
+        let retained_commands = self
+            .applied_commands
+            .values()
+            .chain(self.decided.values())
+            .filter(|command| is_batch_command(command))
+            .cloned()
+            .collect::<Vec<_>>();
+        for command in retained_commands {
+            let id = batch_id(&command)?;
+            if let Some(existing) = self.batch_contents.get(&id) {
+                if existing != &command {
+                    bail!("conflicting retained content for batch {}", id.0);
+                }
+            } else {
+                self.batch_contents.insert(id, command);
+            }
+        }
+        Ok(())
     }
 
     fn persist_snapshot_if_due(&mut self) -> Result<()> {
@@ -1599,16 +2005,28 @@ impl NodeState {
             if line.trim().is_empty() {
                 continue;
             }
-            let entry: RecordRequest = match decode_durable_record(line) {
+            let entry: DurableRecordRequest = match decode_durable_record(line) {
                 Ok(entry) => entry,
                 Err(_) if index + 1 == lines.len() && is_torn_final_record(line) => break,
                 Err(error) => return Err(error).context("decode record log entry"),
             };
-            if entry.slot >= self.next_apply {
+            if entry.request.slot >= self.next_apply {
                 retained.push(entry);
             }
         }
 
+        let retained_batch_ids = retained
+            .iter()
+            .filter_map(|entry| match &entry.request.proposal.value {
+                ConsensusValue::Batch(id) => Some((id.clone(), entry.request.slot)),
+                ConsensusValue::Command(_) => None,
+            })
+            .fold(HashMap::new(), |mut ids, (id, slot)| {
+                ids.entry(id)
+                    .and_modify(|existing: &mut Slot| *existing = (*existing).max(slot))
+                    .or_insert(slot);
+                ids
+            });
         let temp_path = path.with_extension("jsonl.tmp");
         {
             let mut file = OpenOptions::new()
@@ -1634,7 +2052,10 @@ impl NodeState {
                 path.display()
             )
         })?;
-        sync_parent_dir(path)
+        sync_parent_dir(path)?;
+        self.recorded_batch_ids = retained_batch_ids;
+        self.prune_batch_contents();
+        Ok(())
     }
 
     fn persist_decision(&mut self, slot: Slot, command: &Command) -> Result<()> {
@@ -1664,7 +2085,24 @@ impl NodeState {
     }
 
     fn persist_record(&mut self, request: &RecordRequest) -> Result<()> {
+        let batch_content = match &request.proposal.value {
+            ConsensusValue::Batch(id) => Some(BatchContent {
+                id: id.clone(),
+                command: self
+                    .batch_contents
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("cannot persist batch {} without content", id.0))?,
+            }),
+            ConsensusValue::Command(_) => None,
+        };
         let Some(path) = &self.record_log_path else {
+            if let ConsensusValue::Batch(id) = &request.proposal.value {
+                self.recorded_batch_ids
+                    .entry(id.clone())
+                    .and_modify(|slot| *slot = (*slot).max(request.slot))
+                    .or_insert(request.slot);
+            }
             return Ok(());
         };
 
@@ -1673,10 +2111,20 @@ impl NodeState {
             .append(true)
             .open(path)
             .with_context(|| format!("open record log {}", path.display()))?;
-        let line = encode_durable_record(request).context("encode record log entry")?;
+        let line = encode_durable_record(&DurableRecordRequest {
+            request: request.clone(),
+            batch_content,
+        })
+        .context("encode record log entry")?;
         writeln!(file, "{line}").with_context(|| format!("write record log {}", path.display()))?;
         file.sync_data()
             .with_context(|| format!("sync record log {}", path.display()))?;
+        if let ConsensusValue::Batch(id) = &request.proposal.value {
+            self.recorded_batch_ids
+                .entry(id.clone())
+                .and_modify(|slot| *slot = (*slot).max(request.slot))
+                .or_insert(request.slot);
+        }
         Ok(())
     }
 }
@@ -1813,6 +2261,9 @@ fn load_node_state(id: NodeId, data_dir: Option<&FsPath>) -> Result<NodeState> {
     let mut state = NodeState {
         recorder: Recorder::new(id),
         kv: KvState::default(),
+        batch_contents: HashMap::new(),
+        active_batch_ids: HashSet::new(),
+        recorded_batch_ids: HashMap::new(),
         decided: BTreeMap::new(),
         applied_commands: BTreeMap::new(),
         applied_results: BTreeMap::new(),
@@ -1832,12 +2283,16 @@ fn load_node_state(id: NodeId, data_dir: Option<&FsPath>) -> Result<NodeState> {
             let snapshot: NodeSnapshot = decode_durable_record(raw.trim_end())
                 .with_context(|| format!("decode snapshot {}", path.display()))?;
             state.kv = snapshot.kv;
+            state.batch_contents = snapshot.batch_contents;
             state.decided = snapshot.decided;
             state.applied_commands = snapshot.applied_commands;
             state.applied_results = snapshot.applied_results;
             state.next_apply = snapshot.next_apply;
             state.next_propose = snapshot.next_propose.max(snapshot.next_apply);
             state.last_snapshot_next_apply = snapshot.next_apply;
+            state
+                .validate_and_index_batch_contents()
+                .with_context(|| format!("validate snapshot {} batch content", path.display()))?;
             state.persisted_slots = state
                 .applied_commands
                 .keys()
@@ -1860,17 +2315,37 @@ fn load_node_state(id: NodeId, data_dir: Option<&FsPath>) -> Result<NodeState> {
                 if line.trim().is_empty() {
                     continue;
                 }
-                let entry: RecordRequest = match decode_durable_record(line) {
+                let entry: DurableRecordRequest = match decode_durable_record(line) {
                     Ok(entry) => entry,
                     Err(_) if index + 1 == lines.len() && is_torn_final_record(line) => break,
                     Err(error) => return Err(error).context("decode record log entry"),
                 };
-                if entry.slot < replay_floor {
+                if entry.request.slot < replay_floor {
                     continue;
                 }
-                state
-                    .recorder
-                    .record(entry.slot, entry.step, entry.proposal);
+                if let Some(content) = entry.batch_content {
+                    validate_batch_content(&content)
+                        .context("validate record-log batch content")?;
+                    if let Some(existing) = state.batch_contents.get(&content.id) {
+                        if existing != &content.command {
+                            bail!("conflicting record-log content for batch {}", content.id.0);
+                        }
+                    } else {
+                        state.batch_contents.insert(content.id, content.command);
+                    }
+                }
+                if let ConsensusValue::Batch(id) = &entry.request.proposal.value {
+                    state
+                        .recorded_batch_ids
+                        .entry(id.clone())
+                        .and_modify(|slot| *slot = (*slot).max(entry.request.slot))
+                        .or_insert(entry.request.slot);
+                }
+                state.recorder.record(
+                    entry.request.slot,
+                    entry.request.step,
+                    entry.request.proposal,
+                );
             }
         }
     }
@@ -1930,6 +2405,14 @@ fn is_torn_final_record(raw: &str) -> bool {
 struct NetworkDecision {
     slot: Slot,
     value: Command,
+    step: Step,
+    fast_path: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ConsensusDecision {
+    slot: Slot,
+    value: ConsensusValue,
     step: Step,
     fast_path: bool,
 }
@@ -3320,12 +3803,51 @@ async fn record(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<PeerRecordRequest>,
-) -> Result<Json<RecordReply<Command>>, AppError> {
+) -> Result<Json<RecordReply<ConsensusValue>>, AppError> {
     let config = state.config();
-    ensure_signed_cluster_peer(&config, &headers, "POST", "/record", &request)
+    let sender = ensure_signed_cluster_peer(&config, &headers, "POST", "/record", &request)
         .map_err(AppError::forbidden)?;
     ensure_cluster_generation(&config, request.cluster_generation).map_err(AppError::conflict)?;
+    if let ConsensusValue::Batch(id) = &request.request.proposal.value {
+        state.ensure_batch_content(id, sender).await?;
+    }
     Ok(Json(state.record_local(request.request).await?))
+}
+
+async fn store_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<PeerBatchContent>,
+) -> Result<StatusCode, AppError> {
+    let config = state.config();
+    ensure_signed_cluster_peer(&config, &headers, "POST", "/batch", &request)
+        .map_err(AppError::forbidden)?;
+    ensure_cluster_generation(&config, request.cluster_generation).map_err(AppError::conflict)?;
+    state.store_batch_content(request.content).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn fetch_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<BatchFetchRequest>,
+) -> Result<Json<BatchContent>, AppError> {
+    let config = state.config();
+    ensure_signed_cluster_peer(&config, &headers, "POST", "/batch/fetch", &request)
+        .map_err(AppError::forbidden)?;
+    ensure_cluster_generation(&config, request.cluster_generation).map_err(AppError::conflict)?;
+    let command = state
+        .inner
+        .lock()
+        .await
+        .batch_contents
+        .get(&request.id)
+        .cloned()
+        .ok_or_else(|| AppError::not_found(anyhow!("unknown batch {}", request.id.0)))?;
+    Ok(Json(BatchContent {
+        id: request.id,
+        command,
+    }))
 }
 
 async fn command(
@@ -3447,6 +3969,13 @@ impl AppError {
             error,
         }
     }
+
+    fn not_found(error: anyhow::Error) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            error,
+        }
+    }
 }
 
 impl IntoResponse for AppError {
@@ -3464,14 +3993,14 @@ impl From<anyhow::Error> for AppError {
     }
 }
 
-fn best_first(replies: &[RecordReply<Command>]) -> Option<Proposal<Command>> {
+fn best_first(replies: &[RecordReply<ConsensusValue>]) -> Option<Proposal<ConsensusValue>> {
     replies
         .iter()
         .filter_map(|reply| reply.first_current.clone())
         .max()
 }
 
-fn best_prior(replies: &[RecordReply<Command>]) -> Option<Proposal<Command>> {
+fn best_prior(replies: &[RecordReply<ConsensusValue>]) -> Option<Proposal<ConsensusValue>> {
     replies
         .iter()
         .filter_map(|reply| reply.aggregate_prior.clone())
@@ -3479,9 +4008,9 @@ fn best_prior(replies: &[RecordReply<Command>]) -> Option<Proposal<Command>> {
 }
 
 fn unanimous_first_with_priority(
-    replies: &[RecordReply<Command>],
+    replies: &[RecordReply<ConsensusValue>],
     priority: Priority,
-) -> Option<Proposal<Command>> {
+) -> Option<Proposal<ConsensusValue>> {
     let first = replies.first()?.first_current.as_ref()?;
     if first.priority != priority {
         return None;
@@ -3770,6 +4299,9 @@ mod tests {
         NodeState {
             recorder: Recorder::new(1),
             kv: KvState::default(),
+            batch_contents: HashMap::new(),
+            active_batch_ids: HashSet::new(),
+            recorded_batch_ids: HashMap::new(),
             decided: BTreeMap::new(),
             applied_commands: BTreeMap::new(),
             applied_results: BTreeMap::new(),
@@ -3781,6 +4313,14 @@ mod tests {
             next_apply: 0,
             next_propose: 0,
         }
+    }
+
+    fn command_proposal(
+        priority: Priority,
+        proposer: NodeId,
+        command: Command,
+    ) -> Proposal<ConsensusValue> {
+        Proposal::new(priority, proposer, ConsensusValue::Command(command))
     }
 
     fn signing_keys(keys: &[(NodeId, &str)]) -> HashMap<NodeId, Vec<String>> {
@@ -5378,7 +5918,7 @@ mod tests {
             .record_local(RecordRequest {
                 slot: 0,
                 step: LEGACY_STEP_LIMIT + 4,
-                proposal: Proposal::new(
+                proposal: command_proposal(
                     HIGHEST_PRIORITY,
                     2,
                     Command::Put {
@@ -5417,7 +5957,7 @@ mod tests {
                 .record_local(RecordRequest {
                     slot,
                     step: FIRST_ROUND_STEP,
-                    proposal: Proposal::new(
+                    proposal: command_proposal(
                         HIGHEST_PRIORITY,
                         2,
                         Command::Get {
@@ -5586,6 +6126,293 @@ mod tests {
             2,
             "17 commands should form two pipelined slots"
         );
+    }
+
+    #[test]
+    fn batch_consensus_messages_contain_only_the_hash_identifier() {
+        let marker = "large-batch-payload".repeat(256);
+        let command = Command::Batch {
+            commands: vec![Command::Put {
+                key: "batch/key".into(),
+                value: marker.clone(),
+            }],
+        };
+        let value = consensus_value_for_command(&command).unwrap();
+        let request = RecordRequest {
+            slot: 7,
+            step: FIRST_ROUND_STEP,
+            proposal: Proposal::new(HIGHEST_PRIORITY, 1, value.clone()),
+        };
+        let encoded_request = serde_json::to_vec(&request).unwrap();
+        let encoded_command = serde_json::to_vec(&command).unwrap();
+
+        assert!(matches!(value, ConsensusValue::Batch(_)));
+        assert!(encoded_request.len() * 8 < encoded_command.len());
+        assert!(!String::from_utf8(encoded_request)
+            .unwrap()
+            .contains(&marker));
+    }
+
+    #[test]
+    fn request_wrapped_batch_consensus_messages_contain_only_the_hash_identifier() {
+        let marker = "explicit-client-batch-payload".repeat(256);
+        let command = Command::Request {
+            id: RequestId("explicit-batch-request".into()),
+            command: Box::new(Command::Batch {
+                commands: vec![Command::Put {
+                    key: "batch/key".into(),
+                    value: marker.clone(),
+                }],
+            }),
+        };
+        let value = consensus_value_for_command(&command).unwrap();
+        let request = RecordRequest {
+            slot: 8,
+            step: FIRST_ROUND_STEP,
+            proposal: Proposal::new(HIGHEST_PRIORITY, 1, value.clone()),
+        };
+        let encoded_request = serde_json::to_vec(&request).unwrap();
+        let encoded_command = serde_json::to_vec(&command).unwrap();
+
+        assert!(matches!(value, ConsensusValue::Batch(_)));
+        assert!(encoded_request.len() * 8 < encoded_command.len());
+        assert!(!String::from_utf8(encoded_request)
+            .unwrap()
+            .contains(&marker));
+    }
+
+    #[test]
+    fn batch_content_rejects_a_mismatched_hash() {
+        let command = Command::Batch {
+            commands: vec![Command::Get { key: "key".into() }],
+        };
+        let mut id = batch_id(&command).unwrap();
+        id.0.replace_range(..1, if id.0.starts_with('0') { "1" } else { "0" });
+
+        assert!(validate_batch_content(&BatchContent { id, command }).is_err());
+    }
+
+    #[tokio::test]
+    async fn recorder_fetches_missing_batch_content_before_replying() {
+        let source_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source_url = format!("http://{}", source_listener.local_addr().unwrap());
+        let recorder_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let recorder_url = format!("http://{}", recorder_listener.local_addr().unwrap());
+        let peers = vec![
+            Peer {
+                id: 1,
+                url: source_url.clone(),
+            },
+            Peer {
+                id: 2,
+                url: recorder_url.clone(),
+            },
+        ];
+        let source = AppState::new(NodeConfig {
+            id: 1,
+            leader: Some(1),
+            cluster_generation: 21,
+            hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            node_signing_key: "node-1-key".into(),
+            peer_signing_keys: signing_keys(&[(2, "node-2-key")]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
+            data_dir: None,
+            cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
+            peers: peers.clone(),
+        })
+        .unwrap();
+        let recorder = AppState::new(NodeConfig {
+            id: 2,
+            leader: Some(1),
+            cluster_generation: 21,
+            hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            node_signing_key: "node-2-key".into(),
+            peer_signing_keys: signing_keys(&[(1, "node-1-key")]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
+            data_dir: None,
+            cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
+            peers,
+        })
+        .unwrap();
+        let command = Command::Batch {
+            commands: vec![Command::Put {
+                key: "fetched".into(),
+                value: "content".into(),
+            }],
+        };
+        let id = batch_id(&command).unwrap();
+        source
+            .store_batch_content(BatchContent {
+                id: id.clone(),
+                command: command.clone(),
+            })
+            .await
+            .unwrap();
+        let source_server = {
+            let source = source.clone();
+            tokio::spawn(async move {
+                axum::serve(source_listener, source.router()).await.unwrap();
+            })
+        };
+        let recorder_server = {
+            let recorder = recorder.clone();
+            tokio::spawn(async move {
+                axum::serve(recorder_listener, recorder.router())
+                    .await
+                    .unwrap();
+            })
+        };
+        let request = PeerRecordRequest {
+            cluster_generation: 21,
+            request: RecordRequest {
+                slot: 0,
+                step: FIRST_ROUND_STEP,
+                proposal: Proposal::new(HIGHEST_PRIORITY, 1, ConsensusValue::Batch(id.clone())),
+            },
+        };
+
+        let response = signed_json_request(
+            &source.client,
+            reqwest::Method::POST,
+            &recorder_url,
+            "/record",
+            PeerRequestAuth {
+                token: "cluster",
+                sender: 1,
+                signing_key: "node-1-key",
+            },
+            &request,
+        )
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<RecordReply<ConsensusValue>>()
+        .await
+        .unwrap();
+
+        assert_eq!(
+            response.first_current.unwrap().value,
+            ConsensusValue::Batch(id.clone())
+        );
+        assert_eq!(
+            recorder.inner.lock().await.batch_contents.get(&id),
+            Some(&command)
+        );
+        source_server.abort();
+        recorder_server.abort();
+    }
+
+    #[tokio::test]
+    async fn proposer_fetches_an_adopted_batch_before_reproposing_it() {
+        let source_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source_url = format!("http://{}", source_listener.local_addr().unwrap());
+        let proposer_url = "http://127.0.0.1:1".to_string();
+        let peers = vec![
+            Peer {
+                id: 1,
+                url: source_url.clone(),
+            },
+            Peer {
+                id: 2,
+                url: proposer_url.clone(),
+            },
+        ];
+        let source = AppState::new(NodeConfig {
+            id: 1,
+            leader: Some(2),
+            cluster_generation: 22,
+            hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            node_signing_key: "node-1-key".into(),
+            peer_signing_keys: signing_keys(&[(2, "node-2-key")]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
+            data_dir: None,
+            cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
+            peers: peers.clone(),
+        })
+        .unwrap();
+        let proposer = AppState::new(NodeConfig {
+            id: 2,
+            leader: Some(2),
+            cluster_generation: 22,
+            hedge_delay: Duration::ZERO,
+            catch_up_interval: Duration::ZERO,
+            cluster_token: "cluster".into(),
+            client_token: "client".into(),
+            node_signing_key: "node-2-key".into(),
+            peer_signing_keys: signing_keys(&[(1, "node-1-key")]),
+            max_client_request_bytes: DEFAULT_MAX_CLIENT_REQUEST_BYTES,
+            max_peer_request_bytes: DEFAULT_MAX_PEER_REQUEST_BYTES,
+            data_dir: None,
+            cluster_config_path: None,
+            outbound_tls: OutboundTlsConfig::default(),
+            peers,
+        })
+        .unwrap();
+        let adopted = Command::Batch {
+            commands: vec![Command::Put {
+                key: "adopted".into(),
+                value: "batch".into(),
+            }],
+        };
+        let id = batch_id(&adopted).unwrap();
+        source
+            .store_batch_content(BatchContent {
+                id: id.clone(),
+                command: adopted.clone(),
+            })
+            .await
+            .unwrap();
+        source
+            .record_local(RecordRequest {
+                slot: 0,
+                step: FIRST_ROUND_STEP + 4,
+                proposal: Proposal::new(HIGHEST_PRIORITY, 1, ConsensusValue::Batch(id.clone())),
+            })
+            .await
+            .unwrap();
+        let source_server = {
+            let source = source.clone();
+            tokio::spawn(async move {
+                axum::serve(source_listener, source.router()).await.unwrap();
+            })
+        };
+
+        let decision = tokio::time::timeout(
+            Duration::from_secs(2),
+            proposer.propose_slot(
+                0,
+                Command::Get {
+                    key: "losing".into(),
+                },
+                true,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(decision.value, adopted);
+        assert_eq!(
+            proposer.inner.lock().await.batch_contents.get(&id),
+            Some(&decision.value)
+        );
+        source_server.abort();
     }
 
     #[test]
@@ -6102,7 +6929,7 @@ mod tests {
 
     #[test]
     fn fast_path_requires_unanimous_max_priority_proposal() {
-        let left = Proposal::new(
+        let left = command_proposal(
             HIGHEST_PRIORITY,
             1,
             Command::Put {
@@ -6110,7 +6937,7 @@ mod tests {
                 value: "left".into(),
             },
         );
-        let right = Proposal::new(
+        let right = command_proposal(
             HIGHEST_PRIORITY,
             2,
             Command::Put {
@@ -6187,7 +7014,7 @@ mod tests {
         let applied_record = RecordRequest {
             slot: 0,
             step: FIRST_ROUND_STEP,
-            proposal: Proposal::new(
+            proposal: command_proposal(
                 HIGHEST_PRIORITY,
                 1,
                 Command::Put {
@@ -6199,7 +7026,7 @@ mod tests {
         let pending_record = RecordRequest {
             slot: SNAPSHOT_INTERVAL,
             step: FIRST_ROUND_STEP,
-            proposal: Proposal::new(
+            proposal: command_proposal(
                 HIGHEST_PRIORITY,
                 1,
                 Command::Put {
@@ -6264,7 +7091,7 @@ mod tests {
         let reply = restored.recorder.record(
             pending_record.slot,
             FIRST_ROUND_STEP + 1,
-            Proposal::new(
+            command_proposal(
                 1,
                 2,
                 Command::Put {
@@ -6274,6 +7101,54 @@ mod tests {
             ),
         );
         assert_eq!(reply.aggregate_prior, Some(pending_record.proposal));
+    }
+
+    #[test]
+    fn snapshot_recovery_retains_batch_content_for_id_resolution() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let command = Command::Batch {
+            commands: vec![Command::Put {
+                key: "snapshot-batch".into(),
+                value: "retained".into(),
+            }],
+        };
+        let id = batch_id(&command).unwrap();
+        let mut state = load_node_state(1, Some(tempdir.path())).unwrap();
+        state.apply_decision(0, command.clone()).unwrap();
+        state.persist_snapshot().unwrap();
+
+        let restored = load_node_state(1, Some(tempdir.path())).unwrap();
+
+        assert_eq!(restored.batch_contents.get(&id), Some(&command));
+        assert_eq!(restored.kv.stale_value("snapshot-batch"), Some("retained"));
+    }
+
+    #[test]
+    fn legacy_snapshot_rebuilds_batch_content_from_retained_history() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let command = Command::Batch {
+            commands: vec![Command::Put {
+                key: "legacy-snapshot-batch".into(),
+                value: "retained".into(),
+            }],
+        };
+        let id = batch_id(&command).unwrap();
+        let mut state = empty_node_state();
+        state.apply_decision(0, command.clone()).unwrap();
+        let mut legacy_snapshot = serde_json::to_value(state.snapshot_record()).unwrap();
+        legacy_snapshot
+            .as_object_mut()
+            .unwrap()
+            .remove("batch_contents");
+        fs::write(
+            tempdir.path().join("node-1-snapshot.json"),
+            format!("{}\n", encode_durable_record(&legacy_snapshot).unwrap()),
+        )
+        .unwrap();
+
+        let restored = load_node_state(1, Some(tempdir.path())).unwrap();
+
+        assert_eq!(restored.batch_contents.get(&id), Some(&command));
     }
 
     #[test]
@@ -6322,12 +7197,12 @@ mod tests {
         let old_record = RecordRequest {
             slot: 0,
             step: FIRST_ROUND_STEP,
-            proposal: Proposal::new(HIGHEST_PRIORITY, 1, Command::Get { key: "old".into() }),
+            proposal: command_proposal(HIGHEST_PRIORITY, 1, Command::Get { key: "old".into() }),
         };
         let future_record = RecordRequest {
             slot: end,
             step: FIRST_ROUND_STEP,
-            proposal: Proposal::new(
+            proposal: command_proposal(
                 HIGHEST_PRIORITY,
                 1,
                 Command::Get {
@@ -6353,7 +7228,7 @@ mod tests {
             restored.kv.stale_value("latest"),
             Some(expected_latest.as_str())
         );
-        let new_old_proposal = Proposal::new(
+        let new_old_proposal = command_proposal(
             HIGHEST_PRIORITY,
             2,
             Command::Get {
@@ -6368,7 +7243,7 @@ mod tests {
         let future_reply = restored.recorder.record(
             future_record.slot,
             future_record.step,
-            Proposal::new(
+            command_proposal(
                 HIGHEST_PRIORITY,
                 2,
                 Command::Get {
@@ -6558,6 +7433,54 @@ mod tests {
     }
 
     #[test]
+    fn legacy_recorder_log_command_values_still_replay() {
+        #[derive(Serialize)]
+        struct LegacyRecordRequest {
+            slot: Slot,
+            step: Step,
+            proposal: Proposal<Command>,
+        }
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let record_log = tempdir.path().join("node-1-records.jsonl");
+        let legacy = LegacyRecordRequest {
+            slot: 4,
+            step: FIRST_ROUND_STEP,
+            proposal: Proposal::new(
+                HIGHEST_PRIORITY,
+                1,
+                Command::Put {
+                    key: "legacy-record".into(),
+                    value: "yes".into(),
+                },
+            ),
+        };
+        fs::write(
+            &record_log,
+            format!("{}\n", encode_durable_record(&legacy).unwrap()),
+        )
+        .unwrap();
+
+        let mut restored = load_node_state(1, Some(tempdir.path())).unwrap();
+        let reply = restored.recorder.record(
+            legacy.slot,
+            legacy.step + 1,
+            command_proposal(
+                1,
+                2,
+                Command::Get {
+                    key: "other".into(),
+                },
+            ),
+        );
+
+        assert_eq!(
+            reply.aggregate_prior.unwrap().value,
+            ConsensusValue::Command(legacy.proposal.value)
+        );
+    }
+
+    #[test]
     fn corrupted_non_final_command_log_record_fails_recovery() {
         let tempdir = tempfile::tempdir().unwrap();
         let command_log = tempdir.path().join("node-1-commands.jsonl");
@@ -6612,6 +7535,7 @@ mod tests {
             next_apply: 1,
             next_propose: 1,
             kv: KvState::default(),
+            batch_contents: HashMap::new(),
             decided: BTreeMap::new(),
             applied_commands: BTreeMap::new(),
             applied_results: BTreeMap::new(),
@@ -6642,7 +7566,7 @@ mod tests {
         let request = RecordRequest {
             slot: 3,
             step: FIRST_ROUND_STEP,
-            proposal: Proposal::new(
+            proposal: command_proposal(
                 HIGHEST_PRIORITY,
                 1,
                 Command::Put {
@@ -6661,7 +7585,7 @@ mod tests {
         let reply = restored.recorder.record(
             request.slot,
             FIRST_ROUND_STEP + 1,
-            Proposal::new(
+            command_proposal(
                 1,
                 2,
                 Command::Put {
@@ -6675,13 +7599,54 @@ mod tests {
     }
 
     #[test]
+    fn recorder_log_durably_couples_batch_id_with_content_before_apply() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let path = tempdir.path();
+        let command = Command::Batch {
+            commands: vec![Command::Put {
+                key: "durable-batch".into(),
+                value: "content".into(),
+            }],
+        };
+        let id = batch_id(&command).unwrap();
+        let request = RecordRequest {
+            slot: 9,
+            step: FIRST_ROUND_STEP,
+            proposal: Proposal::new(HIGHEST_PRIORITY, 1, ConsensusValue::Batch(id.clone())),
+        };
+        let mut state = load_node_state(1, Some(path)).unwrap();
+        state.batch_contents.insert(id.clone(), command.clone());
+        state.persist_record(&request).unwrap();
+        state
+            .recorder
+            .record(request.slot, request.step, request.proposal.clone());
+        drop(state);
+
+        let mut restored = load_node_state(1, Some(path)).unwrap();
+
+        assert_eq!(restored.batch_contents.get(&id), Some(&command));
+        let reply = restored.recorder.record(
+            request.slot,
+            request.step + 1,
+            command_proposal(
+                1,
+                2,
+                Command::Get {
+                    key: "other".into(),
+                },
+            ),
+        );
+        assert_eq!(reply.aggregate_prior, Some(request.proposal));
+    }
+
+    #[test]
     fn corrupted_final_record_log_record_fails_recovery() {
         let tempdir = tempfile::tempdir().unwrap();
         let record_log = tempdir.path().join("node-1-records.jsonl");
         let request = RecordRequest {
             slot: 3,
             step: FIRST_ROUND_STEP,
-            proposal: Proposal::new(
+            proposal: command_proposal(
                 HIGHEST_PRIORITY,
                 1,
                 Command::Put {
@@ -6775,6 +7740,37 @@ mod tests {
     }
 
     #[test]
+    fn pruning_history_bounds_batch_content_cache() {
+        let mut state = empty_node_state();
+        for slot in 0..(RETAIN_APPLIED_SLOTS + 64) {
+            let command = Command::Batch {
+                commands: vec![Command::Put {
+                    key: format!("batch-cache/{slot}"),
+                    value: slot.to_string(),
+                }],
+            };
+            state
+                .batch_contents
+                .insert(batch_id(&command).unwrap(), command.clone());
+            state.applied_commands.insert(slot, command);
+        }
+        state.next_apply = RETAIN_APPLIED_SLOTS + 64;
+        state.prune_retained_history();
+
+        assert!(state.batch_contents.len() <= RETAIN_APPLIED_SLOTS as usize);
+        let oldest_retained = state.next_apply - RETAIN_APPLIED_SLOTS;
+        let retained = Command::Batch {
+            commands: vec![Command::Put {
+                key: format!("batch-cache/{oldest_retained}"),
+                value: oldest_retained.to_string(),
+            }],
+        };
+        assert!(state
+            .batch_contents
+            .contains_key(&batch_id(&retained).unwrap()));
+    }
+
+    #[test]
     fn rejected_snapshot_does_not_mutate_live_state() {
         let mut state = load_node_state(1, None).unwrap();
         state
@@ -6795,6 +7791,7 @@ mod tests {
             next_apply: 3,
             next_propose: 3,
             kv: snapshot_kv,
+            batch_contents: HashMap::new(),
             decided: BTreeMap::from([(
                 3,
                 Command::Put {
