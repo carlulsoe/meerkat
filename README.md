@@ -1,59 +1,101 @@
 # Meerkat
 
-A Rust implementation path for a production-ready, Meerkat-style replicated database built on the full QuePaxa consensus protocol.
+Meerkat is a Rust implementation of a strongly consistent replicated database built around the [QuePaxa consensus protocol](docs/sources/quepaxa.pdf). It combines a leader fast path with randomized asynchronous fallback, allowing any replica to propose without relying on timeout-driven leader changes for correctness.
 
-The repository is intentionally starting from a small runnable slice, but the target boundary is the complete database system described by the QuePaxa paper and the Cloudflare Meerkat introduction:
+This repository goes beyond a protocol sketch. It contains a runnable HTTP cluster, transactional key-value and lease state machines, durable recovery, membership management, secure peer communication, deterministic fault simulation, and layered formal and integration verification.
 
-- `quepaxa-core`: proposal types, interval summary register, recorders, and a deterministic one-slot proposer.
-- `meerkat-log`: a generic slot-ordered decided log, replicated state-machine driver, and named application host for opaque events.
-- `meerkat-kv`: a compact key-value and lease state machine plus a JSON application adapter applied from log entries.
-- `meerkat-node`: a runnable HTTP node and CLI client with quorum recorder RPCs, client commands, stale reads, and optional local durability.
+> [!IMPORTANT]
+> Meerkat has substantial local correctness evidence, but it is still an independent experimental implementation. It has not been validated by a sustained production deployment or real multi-region benchmark, and it does not claim to be Cloudflare's internal Meerkat implementation.
 
-Production readiness means the implementation must support the full QuePaxa protocol shape, a durable replicated log, transactional KV and leases, automated catch-up, snapshots and compaction, membership reconfiguration, cluster/bootstrap operations, placement-aware deployment, production identity and TLS, observability, operational recovery procedures, and layered verification. Progress toward that boundary is tracked in `docs/implementation-log.md`.
+## Architecture
 
-The reconciled source-claim matrix is in `docs/verification/claim-evidence.md`. It identifies what is implemented, what has bounded/formal/model/live evidence, and what still requires external multi-region deployment validation.
+The project is organized as a five-crate Rust workspace:
 
-## Current Slice
+| Crate | Responsibility |
+| --- | --- |
+| `quepaxa-core` | QuePaxa proposals, priorities, interval-summary recorders, and proposer transitions |
+| `quepaxa-sim` | Deterministic protocol simulation, generated fault schedules, and synthetic global evaluation |
+| `meerkat-log` | Application-neutral decided log, ordered state-machine driver, and multi-application host |
+| `meerkat-kv` | Transactional key-value operations, compare-and-swap, leases, and the KV application adapter |
+| `meerkat-node` | HTTP server, CLI, quorum transport, persistence, catch-up, cluster administration, and observability |
 
-The implemented core follows the concrete QuePaxa shape from the paper:
+A client command follows this path:
 
-- recorders expose an interval summary register operation: `record(step, proposal) -> (step, first_current, aggregate_prior)`.
-- proposers drive four logical phases per round, starting at step `4`.
-- a designated leader can decide on the phase-0 fast path when all quorum replies first saw the leader's maximum-priority proposal.
-- otherwise the proposer spreads and gathers the best observed proposal and decides in phase 2 when its working proposal equals the best prior-step aggregate.
-- runtime non-leader phase-0 priorities are drawn from OS randomness; deterministic priorities remain for tests and simulations.
-- the HTTP node fans recorder RPCs out concurrently and accepts the first valid quorum, so configured peer order does not put a slow earlier peer on the critical path.
-- production proposal rounds, competing-slot retries, catch-up batches, and ordered-result waits have no wall-clock or small fixed-attempt cutoff. They remain pending while a quorum may still make progress; explicit bounds remain available in deterministic simulations. Client command HTTP calls likewise have no default total deadline.
-- client writes are wrapped in replicated request IDs; retrying or hedging the same request ID within the retained 1,024-slot history window returns the original state-machine result without reapplying side effects. Clients must not reuse an expired request ID for a different command.
-- client and server-side hedging use a 25ms delayed-activation schedule by default. `--hedge-delay-ms` changes the delay, and `--hedge-delay-ms 0` activates all hedges at once. A node that receives `/command` starts from leader, local, then configured-peer order through a peer-only `/command/local` endpoint. It keeps each first proposer stable for an eight-command epoch, explores every replica for two epochs, then exploits observed proposer latency and failures. The signed local-command request nominates the first proposer for reserved fast-path priority. This is intentionally paired with request IDs so duplicate proposals are safe.
-- each proposer coalesces concurrent local client commands for a short bounded window into a single replicated `Batch` slot, while each caller still receives its own request-id scoped result.
-- automatic and explicit client batch contents are SHA-256 identified and disseminated separately to a quorum before consensus; recorder proposals carry only the compact ID. A recorder that misses dissemination fetches and validates the content from the signed proposer before replying, and retained content is garbage-collected with log history.
-- proposers pipeline up to eight independent consensus slots. Batch draining continues while earlier slots are in flight; atomic slot reservation prevents collisions, and the state machine buffers out-of-order decisions until the contiguous prefix is available.
-- nodes expose peer-only decided-log batches through `/decisions/{from}` and perform periodic plus pre-proposal catch-up from peers, allowing restarted or lagging nodes to pull missed applied or pending decisions without waiting for the next local write.
-- normal `get` operations are replicated log commands: they wait for all lower decided slots to apply and therefore observe every write ordered before them. `stale-get` is the explicitly weaker local-only API and may omit writes that the contacted replica has not caught up.
-- the replicated-log layer is application-neutral: `StateMachine` binds any ordered event/output types, while `ApplicationHost` routes opaque byte events to multiple named applications and snapshots/restores them atomically. The shipped `KvApplication` adapter serializes the existing transactional KV/lease commands and results as JSON; the node CLI remains the built-in KV-facing adapter.
-- `scripts/evaluate-global.sh` emits a reproducible JSON evaluation over real protocol transitions up to 50 replicas and an explicit five-region synthetic RTT model. The report separates agreement/progress checks from modeled latency and makes no measured WAN-throughput claim.
-- nodes can bootstrap from a shared cluster manifest with static membership and a configured fast-path leader. Given a manifest of developer-allowed locations, `cluster-plan-placement` automatically selects an odd replica set that spreads members across regions and zones and retains quorum after any single selected-zone loss. Secrets, signing keys, and TLS material stay outside the manifest and are supplied through CLI flags or environment variables.
+1. The client assigns a stable request ID and may hedge the command across replicas.
+2. Concurrent commands are coalesced into a batch.
+3. Batch contents are disseminated to a quorum and identified by SHA-256; consensus carries only the compact identifier.
+4. A proposer runs the QuePaxa phases against recorder quorums and returns as soon as a valid quorum is available.
+5. The decided batch enters the slot-ordered replicated log.
+6. Replicas buffer decisions received out of order and apply only the contiguous prefix.
+7. The selected application state machine executes each command exactly once within the retained request-ID window.
 
-## Run A Local Cluster
+Replicated `get` operations are ordered through the same log and observe prior decided writes. `stale-get` is the explicitly weaker local-only read API.
 
-Build and run the automated proof:
+## Implemented Capabilities
+
+### Consensus and replication
+
+- Four-phase QuePaxa proposer with designated-leader fast path and randomized fallback priorities
+- First-valid-quorum RPC collection, independent of configured peer order
+- Client and server-side hedging with adaptive epoch-based proposer selection
+- Automatic command batching and up to eight pipelined consensus slots
+- Compact batch identifiers with separate authenticated content dissemination and fetch
+- Periodic and pre-proposal anti-entropy catch-up
+- No small fixed retry or wall-clock cutoff in production consensus paths
+- Stable request IDs for safe retries and hedged duplicate proposals
+
+### State machines and durability
+
+- Application-neutral replicated-log SDK and named multi-application host
+- Atomic key-value transactions and compare-and-swap operations
+- Replicated leases and lease-guarded writes
+- Checksummed command and recorder logs
+- Atomic checksummed snapshots, replay, and post-snapshot compaction
+- Crash recovery across snapshot-install and log-compaction boundaries
+- Offline validated backup and restore
+
+### Cluster operations and security
+
+- Static cluster manifests and generation-fenced runtime reloads
+- Membership changes guarded by old/new quorum intersection
+- Deterministic fault-domain-aware replica placement
+- Authenticated administration, health, readiness, and cluster-doctor commands
+- HMAC-SHA256 peer identity binding with replay protection and key rotation
+- Optional TLS listeners and peer/client mTLS
+- Configurable request-body limits
+- Prometheus-format metrics and request tracing
+
+## Quick Start
+
+### Prerequisites
+
+- A current stable Rust toolchain
+- `cargo-kani` for the formal-verification suite
+- `curl`, `jq`, and OpenSSL-compatible TLS tooling for the live scripts
+
+Build and run the standard local checks:
 
 ```bash
+cargo build
+cargo test
 scripts/live-test.sh
-scripts/evaluate-global.sh
+```
+
+Run the complete repository evidence gate:
+
+```bash
 scripts/verify-all.sh
 ```
 
-Start three nodes manually:
+This checks formatting, unit and documentation tests, Kani proof harnesses and cover properties, the durable three-node workflow, and deterministic global evaluation.
+
+## Run a Local Cluster
+
+Create a three-node manifest:
 
 ```bash
-export MEERKAT_CLIENT_TOKEN=client-dev
-export NODE1_KEY=node-1-dev-key
-export NODE2_KEY=node-2-dev-key
-export NODE3_KEY=node-3-dev-key
 mkdir -p .data
-cat >.data/cluster.json <<'JSON'
+cat > .data/cluster.json <<'JSON'
 {
   "generation": 0,
   "leader": 1,
@@ -76,93 +118,128 @@ cat >.data/cluster.json <<'JSON'
   ]
 }
 JSON
+```
 
+Set development credentials:
+
+```bash
+export MEERKAT_CLIENT_TOKEN=client-dev
+export NODE1_KEY=node-1-dev-key
+export NODE2_KEY=node-2-dev-key
+export NODE3_KEY=node-3-dev-key
+```
+
+Start each node in a separate terminal:
+
+```bash
 target/debug/meerkat-node serve --id 1 --bind 127.0.0.1:7201 \
-  --cluster-token cluster-dev --client-token "$MEERKAT_CLIENT_TOKEN" --data-dir .data/node1 \
-  --node-signing-key "$NODE1_KEY" --peer-signing-key "2=$NODE2_KEY" --peer-signing-key "3=$NODE3_KEY" \
-  --cluster-config .data/cluster.json
-
-target/debug/meerkat-node serve --id 2 --bind 127.0.0.1:7202 \
-  --cluster-token cluster-dev --client-token "$MEERKAT_CLIENT_TOKEN" --data-dir .data/node2 \
-  --node-signing-key "$NODE2_KEY" --peer-signing-key "1=$NODE1_KEY" --peer-signing-key "3=$NODE3_KEY" \
-  --cluster-config .data/cluster.json
-
-target/debug/meerkat-node serve --id 3 --bind 127.0.0.1:7203 \
-  --cluster-token cluster-dev --client-token "$MEERKAT_CLIENT_TOKEN" --data-dir .data/node3 \
-  --node-signing-key "$NODE3_KEY" --peer-signing-key "1=$NODE1_KEY" --peer-signing-key "2=$NODE2_KEY" \
+  --cluster-token cluster-dev --client-token "$MEERKAT_CLIENT_TOKEN" \
+  --data-dir .data/node1 --node-signing-key "$NODE1_KEY" \
+  --peer-signing-key "2=$NODE2_KEY" --peer-signing-key "3=$NODE3_KEY" \
   --cluster-config .data/cluster.json
 ```
 
-Use the client:
+```bash
+target/debug/meerkat-node serve --id 2 --bind 127.0.0.1:7202 \
+  --cluster-token cluster-dev --client-token "$MEERKAT_CLIENT_TOKEN" \
+  --data-dir .data/node2 --node-signing-key "$NODE2_KEY" \
+  --peer-signing-key "1=$NODE1_KEY" --peer-signing-key "3=$NODE3_KEY" \
+  --cluster-config .data/cluster.json
+```
+
+```bash
+target/debug/meerkat-node serve --id 3 --bind 127.0.0.1:7203 \
+  --cluster-token cluster-dev --client-token "$MEERKAT_CLIENT_TOKEN" \
+  --data-dir .data/node3 --node-signing-key "$NODE3_KEY" \
+  --peer-signing-key "1=$NODE1_KEY" --peer-signing-key "2=$NODE2_KEY" \
+  --cluster-config .data/cluster.json
+```
+
+Exercise the cluster:
 
 ```bash
 target/debug/meerkat-node health --node http://127.0.0.1:7201
 target/debug/meerkat-node put --node http://127.0.0.1:7201 alpha one
-target/debug/meerkat-node put --node http://127.0.0.1:7201 --node http://127.0.0.1:7202 beta two
-target/debug/meerkat-node --request-id client-a:42 cas --node http://127.0.0.1:7203 alpha --expected one three
-target/debug/meerkat-node batch-put --node http://127.0.0.1:7201 gamma=three delta=four
-target/debug/meerkat-node txn --node http://127.0.0.1:7201 cas:alpha:three=four put:epsilon=five
 target/debug/meerkat-node get --node http://127.0.0.1:7202 alpha
 target/debug/meerkat-node cas --node http://127.0.0.1:7203 alpha --expected one two
+target/debug/meerkat-node batch-put --node http://127.0.0.1:7201 beta=two gamma=three
+target/debug/meerkat-node txn --node http://127.0.0.1:7201 cas:alpha:two=four put:delta=five
 target/debug/meerkat-node lease-acquire --node http://127.0.0.1:7202 writer node-a 1
-target/debug/meerkat-node lease-get --node http://127.0.0.1:7202 writer
-target/debug/meerkat-node lease-put --node http://127.0.0.1:7202 writer node-a 1 guarded-key guarded-value
-target/debug/meerkat-node txn --node http://127.0.0.1:7201 lease-put:writer:node-a:1:guarded-key=next-value
-target/debug/meerkat-node stale-get --node http://127.0.0.1:7201 alpha
+target/debug/meerkat-node lease-put --node http://127.0.0.1:7202 writer node-a 1 guarded value
 target/debug/meerkat-node ready --node http://127.0.0.1:7201
 target/debug/meerkat-node metrics --node http://127.0.0.1:7201
 ```
 
-`--cluster-token` authenticates peer-only recorder, apply, local-command, and decision catch-up RPCs. Peer-only RPCs also carry `x-meerkat-node-id`, `x-meerkat-timestamp-ms`, and `x-meerkat-signature`; they are accepted only when the claimed node ID is a configured remote peer and the HMAC-SHA256 signature verifies within the replay window. `--client-token` authenticates client commands and stale reads. Keep the cluster and client tokens distinct.
-`--node-signing-key` signs outbound peer RPCs. `--peer-signing-key id=key` configures verifier material for a remote node and may be repeated for the same node ID during rolling key rotation, for example `--peer-signing-key "2=$NODE2_OLD_KEY" --peer-signing-key "2=$NODE2_KEY"`. Remove retired verifier keys after all peers have moved to the new signing key.
-`--max-client-request-bytes` sets the `/command` body cap and defaults to 1 MiB. `--max-peer-request-bytes` sets the peer/admin protocol-envelope body cap and defaults to 2 MiB. The peer cap must leave envelope headroom above the client cap so an accepted client command can still be wrapped and replicated internally. The same values can be supplied through `MEERKAT_MAX_CLIENT_REQUEST_BYTES` and `MEERKAT_MAX_PEER_REQUEST_BYTES`.
-`--catch-up-interval-ms` controls background anti-entropy catch-up from peers and defaults to 1000ms. Set it to `0` to disable the background loop while keeping pre-proposal catch-up enabled. The same value can be supplied through `MEERKAT_CATCH_UP_INTERVAL_MS`.
-`--cluster-config` points at the shared static membership manifest. The manifest leader is used unless `--leader` is supplied as an override. The older repeated `--peer id=url` form is still supported for development, but it cannot be mixed with `--cluster-config`.
-Peer URLs must use HTTPS unless they are loopback HTTP URLs for local development.
-Set `--tls-cert <cert.pem> --tls-key <key.pem>` on `serve` to run the node listener over HTTPS. Add `--tls-client-ca-cert <ca.pem>` to require client certificates signed by that CA. Node peer traffic and CLI/admin commands can trust a private CA with global `--tls-ca-cert <ca.pem>` and present a client certificate with global `--tls-client-cert <client.pem> --tls-client-key <client-key.pem>`. Token comparison is constant-time, and peer RPCs remain bound to configured node IDs through per-node HMAC signing material; mTLS provides transport identity while the HMAC layer binds requests to Meerkat node IDs.
-Nodes expose unauthenticated `/health`, `/ready`, and `/metrics` endpoints for local load balancers and scrape-based observability. `/ready` returns `503` when the runtime configuration is not ready to serve, and `/metrics` uses Prometheus text format for cluster generation, peer/quorum size, log cursors, snapshot progress, durability mode, and adaptive hedging observations.
-HTTP request tracing is enabled through `tower-http`; set `RUST_LOG=meerkat_node=info,tower_http=debug` to emit per-request spans and response status/latency logs during operations.
+Run `target/debug/meerkat-node --help` or the help for an individual subcommand for the complete CLI reference.
 
-Manage future starts from a manifest:
+## Cluster Administration
+
+The CLI includes manifest and operational workflows:
 
 ```bash
 target/debug/meerkat-node cluster-show --cluster-config .data/cluster.json
-target/debug/meerkat-node cluster-plan-placement --allowed-config .data/allowed-locations.json \
-  --replicas 3 --output .data/cluster.json
+target/debug/meerkat-node cluster-status --cluster-config .data/cluster.json
+target/debug/meerkat-node cluster-doctor --cluster-config .data/cluster.json
 target/debug/meerkat-node cluster-join --cluster-config .data/cluster.json \
   --id 4 --url https://node4.internal:7204 --region us-east --zone us-east-1a
 target/debug/meerkat-node cluster-remove --cluster-config .data/cluster.json --id 4
 target/debug/meerkat-node cluster-set-leader --cluster-config .data/cluster.json --leader 2
-target/debug/meerkat-node cluster-status --cluster-config .data/cluster.json
-target/debug/meerkat-node cluster-doctor --cluster-config .data/cluster.json
-target/debug/meerkat-node cluster-reload --node http://127.0.0.1:7201 --cluster-token cluster-dev
-target/debug/meerkat-node admin-snapshot --node http://127.0.0.1:7201 --cluster-token cluster-dev
-target/debug/meerkat-node backup-data --id 1 --data-dir .data/node1 --backup-dir .data/backups/node1
-target/debug/meerkat-node restore-data --id 1 --data-dir .data/node1 --backup-dir .data/backups/node1
+target/debug/meerkat-node cluster-reload --node http://127.0.0.1:7201 \
+  --cluster-token cluster-dev
+target/debug/meerkat-node admin-snapshot --node http://127.0.0.1:7201 \
+  --cluster-token cluster-dev
 ```
 
-`cluster-plan-placement` treats every member in the allowed-locations manifest as an operator-approved candidate. Every candidate needs `region` and `zone`; the planner chooses an odd `2f+1` set, preferring unused zones and regions before balancing repeated fault domains. It writes a generation-zero boot manifest and prints its quorum, replica-fault, region-loss, and zone-loss report. Planning fails if any single selected-zone loss could remove quorum. Existing output is preserved unless `--force` is supplied. This is deterministic fault-domain placement, not a live latency optimizer; operators control the latency envelope by choosing the allowed locations.
+`cluster-plan-placement` can produce an odd replica set from an operator-approved location manifest. It prefers unused zones and regions and rejects a plan that loses quorum after the loss of any selected zone. This is deterministic fault-domain placement, not a live latency optimizer.
 
-The mutation commands atomically replace the manifest after validation and increment its membership generation. Nodes expose their active generation through `/health`, and `cluster-reload` lets a running node adopt a newer manifest from the path it booted with, including member add/remove changes that preserve old/new majority quorum intersection. New remote members require their verifier material to be pre-provisioned with `--peer-signing-key id=key` before reload, and removed nodes should be stopped rather than reloaded from a manifest that no longer contains their ID. Reload rejects manifests older than the node's active generation and rejects member-set jumps whose old/new majorities can be disjoint. Peer-only replication RPCs carry the sender's manifest generation and receivers reject stale/future generation traffic, so rolling reloads are generation-fenced; the rollout sequence is still operator-coordinated.
-`cluster-status` reads the manifest, probes each member's `/health` and `/ready` endpoints, and reports reachability, readiness quorum, and whether every reachable node is running the manifest generation. `cluster-doctor` prints the same report and exits non-zero unless the cluster has reachable and ready quorum with every manifest member on the current generation.
-`admin-snapshot` is an authenticated online maintenance command that forces a running node to write its current durable snapshot and compact command/recorder logs when `--data-dir` is enabled.
-See `docs/runbooks/operations.md` for the current operator workflow covering startup, health checks, reloads, key rotation, snapshots, backup/restore, and recovery checks.
+See [the operations runbook](docs/runbooks/operations.md) for TLS, key rotation, snapshots, backup and restore, membership rollout, recovery, and observability procedures.
 
-Lease-guarded writes require the current replicated lease holder and epoch to match the supplied guard. A failed lease guard does not mutate the target key and fails the surrounding transaction when used through `txn`.
+## Verification
 
-With `--data-dir`, each node writes checksummed JSONL command and recorder logs, periodically writes an atomic checksummed node snapshot, compacts applied command and recorder log entries after successful snapshots, and restores from snapshot plus any remaining log tail on restart. Older raw JSON records are still accepted during replay for local upgrade compatibility.
-`backup-data` and `restore-data` are offline local maintenance commands for durable node files. Backups validate the source data by replaying the checksummed node state, copy only known node data files, and write a checked manifest with replay cursors. Restore refuses to overwrite existing node files unless `--force` is supplied, validates the manifest file list, restores files atomically, and replays the restored state before reporting success.
+Meerkat uses multiple complementary verification layers:
 
-## Production Roadmap
+- **Executable bounded proofs:** Kani harnesses exercise production transitions and require their target branches to be reachable.
+- **Protocol exploration:** a bounded one-slot model checks agreement, validity, catch-up, quorum loss, and two-proposer convergence.
+- **Generated schedules:** deterministic scenarios inject duplication, delay, loss, reordering, crashes, and recovery.
+- **State-machine models:** serial reference models cover KV operations, transactions, leases, and request IDs.
+- **Integration tests:** ordered application, replicated reads, recovery, reconfiguration, slow minorities, batching, and pipelining use production paths.
+- **Live testing:** a durable three-node process test covers replication, restart, catch-up, and client operations.
 
-Each milestone must update `docs/implementation-log.md`, pass `cargo fmt --check`, `cargo test`, `scripts/live-test.sh`, run `autoreview`, and land in a commit before the next milestone starts.
+The evidence is intentionally scoped. Bounded model checking is not an unbounded proof, generated schedules do not cover every execution, and the five-region latency report is synthetic rather than a WAN measurement.
 
-P1. Production QuePaxa priorities and hedging scheduler.
-P2. Adaptive leader and hedging optimization.
-P3. Durable replicated log catch-up, anti-entropy, pipelining, and automatic batching.
-P4. Snapshots, compaction, log garbage collection, and recovery hardening.
-P5. Transactional KV, lease API hardening, and serializability tests.
-P6. Membership reconfiguration, bootstrap/join/remove flows, and placement hooks.
-P7. Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
-P8. Metrics, tracing, readiness, admin tooling, backup/restore, and operational runbooks.
-P9. Higher-level protocol model, expanded simulation/property tests, and production verification report.
+Useful entry points:
+
+- [Formal-verification design and harness inventory](docs/verification/formal-verification.md)
+- [Claim-to-evidence audit](docs/verification/claim-evidence.md)
+- [Global simulation report](docs/evaluation/global-simulation.md)
+- [`scripts/verify-all.sh`](scripts/verify-all.sh)
+
+## Development History
+
+The repository was developed through T3 Code as a sequence of narrow, evidence-gated milestones. Work began by preserving Cloudflare's Meerkat article and the QuePaxa paper, extracting the protocol structure, and researching Rust verification tools. Subsequent threads implemented one coherent slice at a time, followed by formatting, tests, a live three-node run, `autoreview`, an implementation-log update, and a commit.
+
+This process produced the initial protocol implementation and simulator, then progressively added durability, formal checks, hedging, catch-up, batching, snapshots, transactions, leases, reconfiguration, transport security, operations, deeper fault exploration, pipelining, compact batch dissemination, placement, and the application-neutral SDK.
+
+For the architecture narrative and complete T3 Code thread chronology, read [the technical writeup](docs/technical-writeup.md). The detailed milestone ledger and command evidence are in [the implementation log](docs/implementation-log.md).
+
+## Project Status and Boundaries
+
+The local implementation ledger is complete for the repository's stated feature and verification scope. The remaining evidence is environmental:
+
+- sustained release-build workloads and resource measurements;
+- deployment across real regions and independent fault domains;
+- operator-coordinated failure and recovery exercises;
+- real WAN latency and throughput measurements; and
+- independent review of the protocol reasoning and implementation.
+
+Until that evidence exists, the project should be described as a production-oriented experimental implementation, not as a proven production database.
+
+## Sources
+
+- [QuePaxa paper](docs/sources/quepaxa.pdf)
+- [Preserved Cloudflare Meerkat introduction](docs/sources/cloudflare-meerkat-introduction.html)
+- [Source notes](docs/sources/README.md)
+
+## License
+
+The workspace is licensed under MIT or Apache-2.0, as declared in `Cargo.toml`.
