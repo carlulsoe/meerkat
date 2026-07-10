@@ -95,6 +95,12 @@ Before replying to an ID proposal, a recorder checks its content cache. On a mis
 
 Tests require ID-only record requests for automatic and request-wrapped explicit batches to be at least eight times smaller than representative batches and contain none of their payload, reject a modified hash, exercise a real two-node fetch-on-miss exchange before the recorder replies, make an adopter fetch an unknown ID before re-proposal, recover content from a recorder-only crash before apply, bound the cache across retained history, preserve content through current and legacy snapshot recovery, and replay the legacy recorder-log representation.
 
+### Automatic Fault-Domain Placement
+
+The placement planner accepts only operator-approved manifest locations with explicit region and zone labels and an odd `2f+1` replica count. Its deterministic greedy selection prefers unused zones, then unused regions, then the least represented domains. The resulting boot manifest preserves an allowed leader when selected, otherwise chooses the lowest selected node ID, and resets membership generation to zero.
+
+The planner computes majority size and the maximum replica faults tolerated, reports region and zone diversity, and refuses a plan unless quorum remains after removal of every individual selected zone. Focused tests require a three-replica plan to span three allowed regions/zones, preserve its selected leader, and reject even replica counts and an allowed set confined to one zone. This establishes deterministic fault-domain placement from allowed locations; it does not claim live latency-optimal placement.
+
 ## Tool Notes
 
 - Kani is the best current fit for this repo's bounded Rust core checks. Keep harnesses small and avoid pulling async/networking code into Kani.

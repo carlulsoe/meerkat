@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::fs;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,9 +12,9 @@ use meerkat_node::{
     backup_node_data, fetch_cluster_status_with_tls, fetch_health_with_tls, fetch_metrics_with_tls,
     fetch_readiness_with_tls, force_remote_snapshot_with_tls, load_cluster_manifest, parse_peer,
     read_cluster_manifest, read_stale_with_tls, reload_cluster_with_tls, restore_node_data, serve,
-    submit_to_any_with_tls, update_cluster_manifest, ClusterMember, NodeConfig, NodeTlsConfig,
-    OutboundTlsConfig, Placement, DEFAULT_CATCH_UP_INTERVAL_MS, DEFAULT_MAX_CLIENT_REQUEST_BYTES,
-    DEFAULT_MAX_PEER_REQUEST_BYTES,
+    submit_to_any_with_tls, update_cluster_manifest, write_cluster_manifest, ClusterMember,
+    NodeConfig, NodeTlsConfig, OutboundTlsConfig, Placement, DEFAULT_CATCH_UP_INTERVAL_MS,
+    DEFAULT_MAX_CLIENT_REQUEST_BYTES, DEFAULT_MAX_PEER_REQUEST_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -180,6 +182,16 @@ enum Commands {
     ClusterShow {
         #[arg(long)]
         cluster_config: PathBuf,
+    },
+    ClusterPlanPlacement {
+        #[arg(long)]
+        allowed_config: PathBuf,
+        #[arg(long)]
+        replicas: usize,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        force: bool,
     },
     ClusterJoin {
         #[arg(long)]
@@ -550,6 +562,27 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&manifest)?);
             Ok(())
         }
+        Commands::ClusterPlanPlacement {
+            allowed_config,
+            replicas,
+            output,
+            force,
+        } => {
+            if paths_refer_to_same_file(&allowed_config, &output)? {
+                bail!("--output must differ from --allowed-config");
+            }
+            if output.exists() && !force {
+                bail!(
+                    "placement output {} already exists; pass --force to replace it",
+                    output.display()
+                );
+            }
+            let allowed = read_cluster_manifest(&allowed_config)?;
+            let plan = allowed.plan_placement(replicas)?;
+            write_cluster_manifest(&output, &plan.manifest)?;
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+            Ok(())
+        }
         Commands::ClusterJoin {
             cluster_config,
             id,
@@ -640,6 +673,27 @@ fn placement_from_args(region: Option<String>, zone: Option<String>) -> Option<P
     } else {
         Some(Placement { region, zone })
     }
+}
+
+fn paths_refer_to_same_file(input: &Path, output: &Path) -> Result<bool> {
+    let input = fs::canonicalize(input)
+        .with_context(|| format!("canonicalize input path {}", input.display()))?;
+    let output = if output.exists() {
+        fs::canonicalize(output)
+            .with_context(|| format!("canonicalize output path {}", output.display()))?
+    } else {
+        let parent = output
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent = fs::canonicalize(parent)
+            .with_context(|| format!("canonicalize output directory {}", parent.display()))?;
+        let name = output
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("output path {} has no file name", output.display()))?;
+        parent.join(name)
+    };
+    Ok(input == output)
 }
 
 fn parse_peer_signing_key(raw: &str) -> Result<(u64, String)> {
@@ -910,6 +964,50 @@ mod tests {
             ]
         );
         assert_eq!(keys.get(&3).unwrap(), &vec!["node-3-key".to_string()]);
+    }
+
+    #[test]
+    fn parses_automatic_placement_command() {
+        let cli = Cli::try_parse_from([
+            "meerkat-node",
+            "cluster-plan-placement",
+            "--allowed-config",
+            "allowed.json",
+            "--replicas",
+            "5",
+            "--output",
+            "cluster.json",
+        ])
+        .unwrap();
+
+        assert!(matches!(
+            cli.command,
+            Commands::ClusterPlanPlacement {
+                allowed_config,
+                replicas: 5,
+                output,
+                force: false,
+            } if allowed_config == PathBuf::from("allowed.json")
+                && output == PathBuf::from("cluster.json")
+        ));
+    }
+
+    #[test]
+    fn placement_output_cannot_alias_its_allowed_location_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("allowed.json");
+        fs::write(&input, "{}").unwrap();
+        let dotted_alias = dir.path().join(".").join("allowed.json");
+
+        assert!(paths_refer_to_same_file(&input, &dotted_alias).unwrap());
+        assert!(paths_refer_to_same_file(&input, &input).unwrap());
+        #[cfg(unix)]
+        {
+            let symlink = dir.path().join("allowed-link.json");
+            std::os::unix::fs::symlink(&input, &symlink).unwrap();
+            assert!(paths_refer_to_same_file(&input, &symlink).unwrap());
+        }
+        assert!(!paths_refer_to_same_file(&input, &dir.path().join("cluster.json")).unwrap());
     }
 
     #[test]

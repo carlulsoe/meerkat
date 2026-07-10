@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fs::{self, OpenOptions};
@@ -81,6 +82,18 @@ pub struct ClusterManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leader: Option<NodeId>,
     pub members: Vec<ClusterMember>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PlacementPlan {
+    pub manifest: ClusterManifest,
+    pub replica_count: usize,
+    pub tolerated_replica_faults: usize,
+    pub quorum_size: usize,
+    pub distinct_regions: usize,
+    pub distinct_zones: usize,
+    pub survives_any_single_region_loss: bool,
+    pub survives_any_single_zone_loss: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -3017,6 +3030,100 @@ impl ClusterManifest {
             .collect())
     }
 
+    pub fn plan_placement(&self, replica_count: usize) -> Result<PlacementPlan> {
+        self.validate_static()?;
+        if replica_count == 0 || replica_count > self.members.len() {
+            bail!(
+                "replica count must be between 1 and the {} allowed members",
+                self.members.len()
+            );
+        }
+        if replica_count % 2 == 0 {
+            bail!("replica count must be odd to form a 2f+1 crash-fault configuration");
+        }
+
+        let candidates = self
+            .members
+            .iter()
+            .map(|member| {
+                let placement = member.placement.as_ref().ok_or_else(|| {
+                    anyhow!("allowed member {} needs placement metadata", member.id)
+                })?;
+                let region = placement
+                    .region
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("allowed member {} needs a region", member.id))?
+                    .trim()
+                    .to_string();
+                let zone = placement
+                    .zone
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("allowed member {} needs a zone", member.id))?
+                    .trim()
+                    .to_string();
+                Ok((member, region.clone(), format!("{region}/{zone}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut selected = Vec::with_capacity(replica_count);
+        let mut selected_ids = HashSet::with_capacity(replica_count);
+        let mut region_counts = HashMap::<String, usize>::new();
+        let mut zone_counts = HashMap::<String, usize>::new();
+        while selected.len() < replica_count {
+            let (member, region, zone) = candidates
+                .iter()
+                .filter(|(member, _, _)| !selected_ids.contains(&member.id))
+                .max_by_key(|(member, region, zone)| {
+                    (
+                        !zone_counts.contains_key(zone),
+                        !region_counts.contains_key(region),
+                        Reverse(*zone_counts.get(zone).unwrap_or(&0)),
+                        Reverse(*region_counts.get(region).unwrap_or(&0)),
+                        Reverse(member.id),
+                    )
+                })
+                .expect("validated replica count leaves an unselected candidate");
+            selected_ids.insert(member.id);
+            *region_counts.entry(region.clone()).or_default() += 1;
+            *zone_counts.entry(zone.clone()).or_default() += 1;
+            selected.push((*member).clone());
+        }
+        selected.sort_by_key(|member| member.id);
+
+        let quorum = quorum_size(replica_count);
+        let tolerated_replica_faults = replica_count - quorum;
+        let survives_any_single_region_loss = region_counts
+            .values()
+            .all(|count| replica_count - count >= quorum);
+        let survives_any_single_zone_loss = zone_counts
+            .values()
+            .all(|count| replica_count - count >= quorum);
+        if !survives_any_single_zone_loss {
+            bail!(
+                "allowed locations cannot place {replica_count} replicas while retaining quorum after any single-zone loss"
+            );
+        }
+
+        let leader = self
+            .leader
+            .filter(|leader| selected_ids.contains(leader))
+            .or_else(|| selected.first().map(|member| member.id));
+        Ok(PlacementPlan {
+            manifest: ClusterManifest {
+                generation: 0,
+                leader,
+                members: selected,
+            },
+            replica_count,
+            tolerated_replica_faults,
+            quorum_size: quorum,
+            distinct_regions: region_counts.len(),
+            distinct_zones: zone_counts.len(),
+            survives_any_single_region_loss,
+            survives_any_single_zone_loss,
+        })
+    }
+
     pub fn add_member(&mut self, mut member: ClusterMember) -> Result<()> {
         if self.members.iter().any(|current| current.id == member.id) {
             bail!("cluster member {} already exists", member.id);
@@ -4990,6 +5097,80 @@ mod tests {
     }
 
     #[test]
+    fn placement_planner_spreads_replicas_across_allowed_fault_domains() {
+        let locations = [
+            (1, "eu", "a"),
+            (2, "eu", "b"),
+            (3, "us", "a"),
+            (4, "us", "b"),
+            (5, "ap", "a"),
+        ];
+        let manifest = ClusterManifest {
+            generation: 9,
+            leader: Some(3),
+            members: locations
+                .into_iter()
+                .map(|(id, region, zone)| ClusterMember {
+                    id,
+                    url: format!("https://node-{id}.example"),
+                    placement: Some(Placement {
+                        region: Some(region.into()),
+                        zone: Some(zone.into()),
+                    }),
+                })
+                .collect(),
+        };
+
+        let plan = manifest.plan_placement(3).unwrap();
+
+        assert_eq!(
+            plan.manifest
+                .members
+                .iter()
+                .map(|member| member.id)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 5]
+        );
+        assert_eq!(plan.manifest.generation, 0);
+        assert_eq!(plan.manifest.leader, Some(3));
+        assert_eq!(plan.tolerated_replica_faults, 1);
+        assert_eq!(plan.quorum_size, 2);
+        assert_eq!(plan.distinct_regions, 3);
+        assert_eq!(plan.distinct_zones, 3);
+        assert!(plan.survives_any_single_region_loss);
+        assert!(plan.survives_any_single_zone_loss);
+    }
+
+    #[test]
+    fn placement_planner_rejects_even_counts_and_single_zone_quorum_loss() {
+        let manifest = ClusterManifest {
+            generation: 0,
+            leader: None,
+            members: (1..=3)
+                .map(|id| ClusterMember {
+                    id,
+                    url: format!("https://node-{id}.example"),
+                    placement: Some(Placement {
+                        region: Some("eu".into()),
+                        zone: Some("shared".into()),
+                    }),
+                })
+                .collect(),
+        };
+
+        assert!(manifest
+            .plan_placement(2)
+            .unwrap_err()
+            .to_string()
+            .contains("odd"));
+        assert!(manifest
+            .plan_placement(3)
+            .unwrap_err()
+            .to_string()
+            .contains("single-zone loss"));
+    }
+
+    #[test]
     fn cluster_manifest_add_remove_round_trip_uses_valid_manifest() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cluster.json");
@@ -6102,14 +6283,26 @@ mod tests {
         }
         barrier.wait().await;
 
-        tokio::time::sleep(CLIENT_BATCH_WINDOW * 4).await;
-        {
-            let batcher = state.client_batcher.lock().await;
-            assert!(
-                batcher.queue.is_empty(),
-                "later batch remained queued behind an in-flight slot"
-            );
-        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let batcher = state.client_batcher.lock().await;
+                if batcher.draining {
+                    break;
+                }
+                drop(batcher);
+                tokio::task::yield_now().await;
+            }
+            loop {
+                let batcher = state.client_batcher.lock().await;
+                if batcher.queue.is_empty() {
+                    break;
+                }
+                drop(batcher);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("later batch remained queued behind an in-flight slot");
         drop(held_permits);
 
         let mut slots = HashSet::new();

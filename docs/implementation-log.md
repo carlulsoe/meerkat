@@ -30,13 +30,14 @@ Status:
   - [x] P5a: Atomic KV transactions with CAS-guarded rollback semantics.
   - [x] P5b: Lease inspection and lease-guarded KV writes with rollback semantics.
   - [x] P5c: Model-based serializability coverage for KV, leases, transactions, and request IDs.
-- [ ] P6: Membership reconfiguration, bootstrap/join/remove flows, and placement hooks.
+- [x] P6: Membership reconfiguration, bootstrap/join/remove flows, and automatic placement.
   - [x] P6a: Static cluster manifest bootstrap with placement metadata.
   - [x] P6b: Validated manifest join/remove/leader workflows with atomic persistence.
   - [x] P6c: Manifest membership generations exposed at runtime.
   - [x] P6d: Admin runtime manifest reload with generation guard.
   - [x] P6e: Runtime member-set manifest adoption with pre-provisioned peer identity.
-  - [ ] P6f: Generation-fenced peer replication RPCs.
+  - [x] P6f: Generation-fenced peer replication RPCs.
+  - [x] P6g: Automatic fault-domain-aware placement from developer-allowed locations.
 - [ ] P7: Production identity, TLS/mTLS, authorization, transport limits, and key rotation.
   - [x] P7a: Configured node identity binding for peer-only RPCs.
   - [x] P7b: HMAC-signed peer RPCs with timestamp replay window.
@@ -332,6 +333,39 @@ Review:
 - Accepted P2 finding: validated batch content had no pruning path and could grow without bound. Fixed by retaining only active, unapplied-recorder, pending-decision, and bounded applied-history references and added a cache-bound regression.
 - Accepted P1 finding: pre-FV7c snapshots decode without a batch cache even when retained history contains batches, so an upgraded node could synthesize IDs it could not serve. Fixed by validating and rebuilding the cache from retained applied/pending commands during startup and snapshot installation, with a legacy-snapshot regression.
 - Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.82`).
+
+Commit:
+
+- Landed in the milestone commit containing this log entry.
+
+## 2026-07-10 - FV8a: Automatic Fault-Domain-Aware Placement
+
+Scope:
+
+- Replaced placement metadata's future-hook status with a deterministic planner over developer/operator-approved locations.
+- Required explicit region and zone labels and odd `2f+1` replica counts.
+- Preferred unused zones, unused regions, and then the least represented fault domains with stable node-ID tie-breaking.
+- Computed quorum, replica-fault tolerance, region/zone diversity, and single-domain-loss survivability for every result.
+- Rejected plans that cannot retain quorum after any single selected-zone loss.
+- Added `cluster-plan-placement` to write a generation-zero boot manifest without overwriting existing output unless `--force` is explicit.
+- Documented the deliberate boundary between automatic fault-domain placement and non-claimed live latency optimization.
+- Replaced an unrelated fixed 40ms pipeline-test sleep exposed by the full gate with a bounded state-based wait; the regression then passed five consecutive focused runs.
+
+Proof:
+
+- `cargo fmt --all -- --check`
+- `cargo test -p meerkat-node placement -- --nocapture` (4 focused tests passed before alias hardening)
+- `cargo test -p meerkat-node placement_output_cannot_alias_its_allowed_location_input -- --nocapture`
+- `cargo test -p meerkat-node batcher_drains_later_batches_while_earlier_slots_are_in_flight -- --nocapture` (5 consecutive runs passed)
+- `cargo test` (workspace: 134 unit tests and all doc tests passed)
+- `scripts/verify-formal.sh` (6/6 harnesses successful; every cover property satisfied)
+- `scripts/live-test.sh` (three-node live test passed)
+
+Review:
+
+- Command: `python3 /home/carluc/.codex/skills/autoreview/scripts/autoreview --mode local`
+- Accepted P2 finding: `--force` compared raw path spellings and could overwrite the allowed-location input through an equivalent or symlinked output path. Fixed by comparing canonical filesystem identities (or a canonical parent plus filename for new output) and added alias regressions.
+- Final result: `autoreview clean: no accepted/actionable findings reported` (`patch is correct`, confidence `0.86`).
 
 Commit:
 

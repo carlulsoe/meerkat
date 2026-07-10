@@ -29,7 +29,7 @@ The implemented core follows the concrete QuePaxa shape from the paper:
 - proposers pipeline up to eight independent consensus slots. Batch draining continues while earlier slots are in flight; atomic slot reservation prevents collisions, and the state machine buffers out-of-order decisions until the contiguous prefix is available.
 - nodes expose peer-only decided-log batches through `/decisions/{from}` and perform periodic plus pre-proposal catch-up from peers, allowing restarted or lagging nodes to pull missed applied or pending decisions without waiting for the next local write.
 - normal `get` operations are replicated log commands: they wait for all lower decided slots to apply and therefore observe every write ordered before them. `stale-get` is the explicitly weaker local-only API and may omit writes that the contacted replica has not caught up.
-- nodes can bootstrap from a shared cluster manifest with static membership, a configured fast-path leader, and placement metadata for future policy hooks. Secrets, signing keys, and TLS material stay outside the manifest and are supplied through CLI flags or environment variables.
+- nodes can bootstrap from a shared cluster manifest with static membership and a configured fast-path leader. Given a manifest of developer-allowed locations, `cluster-plan-placement` automatically selects an odd replica set that spreads members across regions and zones and retains quorum after any single selected-zone loss. Secrets, signing keys, and TLS material stay outside the manifest and are supplied through CLI flags or environment variables.
 
 ## Run A Local Cluster
 
@@ -121,6 +121,8 @@ Manage future starts from a manifest:
 
 ```bash
 target/debug/meerkat-node cluster-show --cluster-config .data/cluster.json
+target/debug/meerkat-node cluster-plan-placement --allowed-config .data/allowed-locations.json \
+  --replicas 3 --output .data/cluster.json
 target/debug/meerkat-node cluster-join --cluster-config .data/cluster.json \
   --id 4 --url https://node4.internal:7204 --region us-east --zone us-east-1a
 target/debug/meerkat-node cluster-remove --cluster-config .data/cluster.json --id 4
@@ -133,7 +135,9 @@ target/debug/meerkat-node backup-data --id 1 --data-dir .data/node1 --backup-dir
 target/debug/meerkat-node restore-data --id 1 --data-dir .data/node1 --backup-dir .data/backups/node1
 ```
 
-These commands atomically replace the manifest after validation and increment its membership generation. Nodes expose their active generation through `/health`, and `cluster-reload` lets a running node adopt a newer manifest from the path it booted with, including member add/remove changes that preserve old/new majority quorum intersection. New remote members require their verifier material to be pre-provisioned with `--peer-signing-key id=key` before reload, and removed nodes should be stopped rather than reloaded from a manifest that no longer contains their ID. Reload rejects manifests older than the node's active generation and rejects member-set jumps whose old/new majorities can be disjoint. Peer-only replication RPCs carry the sender's manifest generation and receivers reject stale/future generation traffic, so rolling reloads are generation-fenced; the rollout sequence is still operator-coordinated.
+`cluster-plan-placement` treats every member in the allowed-locations manifest as an operator-approved candidate. Every candidate needs `region` and `zone`; the planner chooses an odd `2f+1` set, preferring unused zones and regions before balancing repeated fault domains. It writes a generation-zero boot manifest and prints its quorum, replica-fault, region-loss, and zone-loss report. Planning fails if any single selected-zone loss could remove quorum. Existing output is preserved unless `--force` is supplied. This is deterministic fault-domain placement, not a live latency optimizer; operators control the latency envelope by choosing the allowed locations.
+
+The mutation commands atomically replace the manifest after validation and increment its membership generation. Nodes expose their active generation through `/health`, and `cluster-reload` lets a running node adopt a newer manifest from the path it booted with, including member add/remove changes that preserve old/new majority quorum intersection. New remote members require their verifier material to be pre-provisioned with `--peer-signing-key id=key` before reload, and removed nodes should be stopped rather than reloaded from a manifest that no longer contains their ID. Reload rejects manifests older than the node's active generation and rejects member-set jumps whose old/new majorities can be disjoint. Peer-only replication RPCs carry the sender's manifest generation and receivers reject stale/future generation traffic, so rolling reloads are generation-fenced; the rollout sequence is still operator-coordinated.
 `cluster-status` reads the manifest, probes each member's `/health` and `/ready` endpoints, and reports reachability, readiness quorum, and whether every reachable node is running the manifest generation. `cluster-doctor` prints the same report and exits non-zero unless the cluster has reachable and ready quorum with every manifest member on the current generation.
 `admin-snapshot` is an authenticated online maintenance command that forces a running node to write its current durable snapshot and compact command/recorder logs when `--data-dir` is enabled.
 See `docs/runbooks/operations.md` for the current operator workflow covering startup, health checks, reloads, key rotation, snapshots, backup/restore, and recovery checks.

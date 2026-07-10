@@ -9,6 +9,8 @@ This runbook describes the operational path supported by the current implementat
 3. Confirm each process serves `/health`, `/ready`, and `/metrics`.
 4. Run `meerkat-node cluster-doctor --cluster-config <path>` and require `"operational": true` before admitting client traffic.
 
+For a new cluster, list every developer-approved location as a manifest member with `region` and `zone`, then run `meerkat-node cluster-plan-placement --allowed-config <allowed.json> --replicas <odd-count> --output <cluster.json>`. Inspect the printed survivability report before provisioning. The command refuses a selection that loses quorum with one zone and refuses to replace an existing output unless `--force` is explicit.
+
 ## Health Checks
 
 - Use `/health` for lightweight liveness and active generation reporting.
