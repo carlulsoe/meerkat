@@ -91,6 +91,20 @@ This checks formatting, unit and documentation tests, Kani proof harnesses and c
 
 ## Run a Local Cluster
 
+### Visual demo dashboard
+
+Launch the interactive five-node consensus demo:
+
+```bash
+scripts/demo.sh
+```
+
+Then open `http://127.0.0.1:8088`. The dashboard controls real Meerkat
+processes on ports 7301–7305 and includes a guided multi-failure, quorum-loss,
+and recovery story.
+Stopping the dashboard also stops its cluster; demo data is retained locally
+so restarted replicas can demonstrate durable catch-up.
+
 Create a three-node manifest:
 
 ```bash
